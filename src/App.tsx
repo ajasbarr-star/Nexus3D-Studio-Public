@@ -176,8 +176,8 @@ function BufferedNumberInput({ value, step = 0.1, disabled = false, ariaLabel, o
 
 const NexusDeviceIdentity = registerPlugin<{
   getOrCreateIdentity(options: { legacyDeviceId: string }): Promise<{ deviceId: string; registered: boolean; cloudConsent: boolean }>;
-  enqueueRdsEvents(options: { deviceId: string; eventsJson: string }): Promise<{ accepted: number; acknowledged: number; pending: number; cloudPending?: number; cloudConsent?: boolean; cloudQueueFull?: boolean; cloudQueuePersisted?: boolean }>;
-  flushRdsOutbox(): Promise<{ acknowledged: number; pending: number; cloudPending?: number; cloudConsent?: boolean }>;
+  enqueueRdsEvents(options: { deviceId: string; eventsJson: string }): Promise<{ accepted: number; acknowledged: number; pending: number; deliveryStatus?: string; deliveryError?: string; lastAttemptAt?: number; cloudPending?: number; cloudConsent?: boolean; cloudQueueFull?: boolean; cloudQueuePersisted?: boolean }>;
+  flushRdsOutbox(): Promise<{ acknowledged: number; pending: number; deliveryStatus?: string; deliveryError?: string; lastAttemptAt?: number; cloudPending?: number; cloudConsent?: boolean }>;
   requestCloudConsent(): Promise<{ enabled: boolean; alreadyDecided: boolean }>;
 }>('NexusDeviceIdentity');
 
@@ -431,6 +431,13 @@ export default function App() {
           }))),
         });
         const accepted = Number(result?.accepted || 0);
+        const pending = Number(result?.pending || 0);
+        if (pending > 0) {
+          const reason = String(result?.deliveryError || result?.deliveryStatus || 'WAITING_FOR_ACK');
+          setStatus('Diagnostics IPC ' + reason + ' · ' + pending + ' pending event(s)');
+        } else if (Number(result?.acknowledged || 0) > 0) {
+          setStatus('Diagnostics IPC acknowledged ' + Number(result.acknowledged) + ' event(s)');
+        }
         if (accepted < batch.length) break;
         pendingRdsIpcEventsRef.current.splice(0, batch.length);
         if (result?.cloudQueueFull || result?.cloudQueuePersisted === false) {
