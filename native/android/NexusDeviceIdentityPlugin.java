@@ -62,6 +62,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final String CLOUD_OUTBOX = "rds_cloud_outbox_v1";
     private static final String CLOUD_OVERFLOW_OUTBOX = "rds_cloud_overflow_outbox_v1";
     private static final String NEXT_SEQUENCE = "rds_ipc_next_sequence_v1";
+    private static final String IPC_LAST_STATUS = "rds_ipc_last_status";
+    private static final String IPC_LAST_ERROR = "rds_ipc_last_error";
+    private static final String IPC_LAST_ATTEMPT = "rds_ipc_last_attempt_epoch_ms";
     private static final int MAX_QUEUE = 2000;
     private static final int MAX_OUTBOX_BYTES = 10 * 1024 * 1024;
     private static final int MAX_CLOUD_OUTBOX_BYTES = 10 * 1024 * 1024;
@@ -471,6 +474,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             result.put("cloudConsent", cloudConsent);
             result.put("cloudQueueFull", cloudQueueFull);
             result.put("cloudQueuePersisted", cloudQueuePersisted);
+            result.put("deliveryStatus", prefs.getString(IPC_LAST_STATUS, "NOT_ATTEMPTED"));
+            result.put("deliveryError", prefs.getString(IPC_LAST_ERROR, ""));
+            result.put("lastAttemptAt", prefs.getLong(IPC_LAST_ATTEMPT, 0L));
             call.resolve(result);
         } catch (Exception error) {
             android.util.Log.w("NexusDeviceIdentity", "RDS IPC events remain pending or were rejected.", error);
@@ -489,6 +495,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             result.put("cloudPending", new JSONArray(preferences().getString(CLOUD_OUTBOX, "[]")).length()
                     + new JSONArray(preferences().getString(CLOUD_OVERFLOW_OUTBOX, "[]")).length());
             result.put("cloudConsent", cloudConsent);
+            result.put("deliveryStatus", preferences().getString(IPC_LAST_STATUS, "NOT_ATTEMPTED"));
+            result.put("deliveryError", preferences().getString(IPC_LAST_ERROR, ""));
+            result.put("lastAttemptAt", preferences().getLong(IPC_LAST_ATTEMPT, 0L));
             call.resolve(result);
         } catch (Exception error) {
             call.reject("Diagnostics IPC outbox flush failed; pending events were retained.", error);
@@ -551,6 +560,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         JSONArray queue = new JSONArray(prefs.getString(OUTBOX, "[]"));
         int totalAcknowledged = 0;
         int consecutiveUnacknowledged = 0;
+        if (queue.length() == 0) {
+            prefs.edit().putString(IPC_LAST_STATUS, "OUTBOX_EMPTY").putString(IPC_LAST_ERROR, "").commit();
+        }
         String[] authorities = new String[] {
                 "content://com.nexus3d.diagnostics.bridge",
                 "content://com.nexus3d.diagnostics.debug.bridge"
@@ -619,6 +631,13 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             consecutiveUnacknowledged++;
             if (consecutiveUnacknowledged >= passLimit) break;
         }
+        if (totalAcknowledged > 0) {
+            prefs.edit().putString(IPC_LAST_STATUS, "ACKNOWLEDGED")
+                    .putString(IPC_LAST_ERROR, "").putLong(IPC_LAST_ATTEMPT, System.currentTimeMillis()).commit();
+        } else if (queue.length() > 0) {
+            prefs.edit().putString(IPC_LAST_STATUS, "PENDING_NO_ACK")
+                    .putLong(IPC_LAST_ATTEMPT, System.currentTimeMillis()).commit();
+        }
         return totalAcknowledged;
     }
 
@@ -630,9 +649,19 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 Bundle response = getContext().getContentResolver().call(
                         Uri.parse(authority), "ingestBatch", null, extras
                 );
-                if (response != null && response.getBoolean("ok", false)) return response;
+                if (response != null && response.getBoolean("ok", false)) {
+                    preferences().edit().putString(IPC_LAST_STATUS, "PROVIDER_ACCEPTED")
+                            .putString(IPC_LAST_ERROR, "").putLong(IPC_LAST_ATTEMPT, System.currentTimeMillis()).commit();
+                    return response;
+                }
+                String rejection = response == null ? "Provider returned no response" : response.getString("error", "Provider returned ok=false");
+                preferences().edit().putString(IPC_LAST_STATUS, "PROVIDER_REJECTED")
+                        .putString(IPC_LAST_ERROR, authority + ": " + rejection).putLong(IPC_LAST_ATTEMPT, System.currentTimeMillis()).commit();
             } catch (Exception unavailableOrRejected) {
-                // Try the alternate installed package, then let the caller retain/reorder the event.
+                String reason = unavailableOrRejected.getClass().getSimpleName() + ": " + String.valueOf(unavailableOrRejected.getMessage());
+                preferences().edit().putString(IPC_LAST_STATUS, "PROVIDER_CALL_FAILED")
+                        .putString(IPC_LAST_ERROR, authority + ": " + reason).putLong(IPC_LAST_ATTEMPT, System.currentTimeMillis()).commit();
+                android.util.Log.w("NexusDeviceIdentity", "Diagnostics provider call failed for " + authority + ": " + reason);
             }
         }
         return null;
