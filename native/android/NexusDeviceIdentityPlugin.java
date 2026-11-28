@@ -460,8 +460,18 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             }
             if (response == null) break;
             java.util.ArrayList<String> ack = response.getStringArrayList("acknowledgedEventIds");
+            Set<String> batchEventIds = new HashSet<>();
+            for (int i = 0; i < batch.length(); i++) {
+                batchEventIds.add(batch.getJSONObject(i).optString("eventId"));
+            }
             Set<String> acknowledgedIds = new HashSet<>();
-            if (ack != null) acknowledgedIds.addAll(ack);
+            if (ack != null) {
+                for (String eventId : ack) {
+                    if (batchEventIds.contains(eventId)) acknowledgedIds.add(eventId);
+                }
+            }
+            // Never let a malformed or unexpected receiver response acknowledge
+            // events outside the exact batch that was just delivered.
             if (acknowledgedIds.isEmpty()) break;
             JSONArray remaining = new JSONArray();
             int removed = 0;
