@@ -58,6 +58,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final String ID = "installation_id";
     private static final String SECRET_IV = "credential_iv";
     private static final String SECRET_CIPHER = "credential_cipher";
+    private static final String UNIQUE_CODE_IV = "unique_code_iv";
+    private static final String UNIQUE_CODE_CIPHER = "unique_code_cipher";
     private static final String OUTBOX = "rds_ipc_outbox_v1";
     private static final String CLOUD_OUTBOX = "rds_cloud_outbox_v1";
     private static final String CLOUD_OVERFLOW_OUTBOX = "rds_cloud_overflow_outbox_v1";
@@ -92,6 +94,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             Identity identity = loadOrCreate(getContext(), legacyId);
             JSObject result = new JSObject();
             result.put("deviceId", identity.installationId);
+            result.put("uniqueCode", identity.uniqueCode);
             boolean consent = hasCurrentConsent(preferences());
             result.put("registered", preferences().getBoolean(REGISTERED, false));
             result.put("cloudConsent", consent);
@@ -521,6 +524,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 ? source.optJSONObject("details").toString() : source.optString("details", "");
         JSONObject detailsEnvelope = new JSONObject();
         detailsEnvelope.put("deviceId", deviceId);
+        detailsEnvelope.put("uniqueCode", getOrCreateUniqueCode(prefs));
         detailsEnvelope.put("appVersion", prefs.getString(APP_VERSION, "unknown"));
         detailsEnvelope.put("buildNumber", source.optLong("buildNumber", prefs.getLong(APP_BUILD_NUMBER, 0L)));
         int payloadLength = rawDetails.length();
@@ -535,6 +539,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         String originalEventId = source.optString("id", "");
         event.put("eventId", isUuid(originalEventId) ? originalEventId : UUID.randomUUID().toString());
         event.put("deviceId", deviceId);
+        event.put("uniqueCode", getOrCreateUniqueCode(prefs));
         event.put("sequence", sequence);
         event.put("schemaVersion", 1);
         event.put("source", sourceName);
@@ -549,6 +554,18 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private int flushOutbox() throws Exception {
         SharedPreferences prefs = preferences();
         JSONArray queue = new JSONArray(prefs.getString(OUTBOX, "[]"));
+        String uniqueCode = getOrCreateUniqueCode(prefs);
+        boolean queueUpdated = false;
+        for (int i = 0; i < queue.length(); i++) {
+            JSONObject pending = queue.getJSONObject(i);
+            if (pending.optString("uniqueCode").isBlank()) {
+                pending.put("uniqueCode", uniqueCode);
+                queueUpdated = true;
+            }
+        }
+        if (queueUpdated && !prefs.edit().putString(OUTBOX, queue.toString()).commit()) {
+            throw new IllegalStateException("Unable to attach installation Unique Code to pending reports.");
+        }
         int totalAcknowledged = 0;
         int consecutiveUnacknowledged = 0;
         String[] authorities = new String[] {
@@ -768,6 +785,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         formatter.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
         JSONObject event = new JSONObject();
         event.put("eventId", stored.optString("eventId"));
+        event.put("deviceId", stored.optString("deviceId", ""));
+        event.put("uniqueCode", stored.optString("uniqueCode", ""));
         event.put("sessionId", stored.optString("sessionId", "UNASSIGNED_SESSION"));
         event.put("sequence", stored.optLong("sequence", 0));
         event.put("schemaVersion", stored.optInt("schemaVersion", 1));
@@ -798,7 +817,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             if (credential == null || credential.length() != 64) {
                 throw new IllegalStateException("Stored installation credential is invalid.");
             }
-            return new Identity(installationId, credential);
+            return new Identity(installationId, credential, getOrCreateUniqueCode(prefs));
         }
 
         String migratedId = parseLegacyUuid(legacyId);
@@ -809,7 +828,36 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         encryptCredential(prefs, credential);
         boolean saved = prefs.edit().putString(ID, installationId).putBoolean("registered", false).commit();
         if (!saved) throw new IllegalStateException("Unable to persist installation identity.");
-        return new Identity(installationId, credential);
+        return new Identity(installationId, credential, getOrCreateUniqueCode(prefs));
+    }
+
+    private String getOrCreateUniqueCode(SharedPreferences prefs) throws Exception {
+        String iv = prefs.getString(UNIQUE_CODE_IV, null);
+        String encrypted = prefs.getString(UNIQUE_CODE_CIPHER, null);
+        if (iv != null || encrypted != null) {
+            if (iv == null || encrypted == null) throw new IllegalStateException("Partial installation Unique Code state detected.");
+            String value = decryptStoredValue(iv, encrypted);
+            if (value == null || !value.matches("(?i)^N3D-[0-9A-F]{32}$")) throw new IllegalStateException("Stored installation Unique Code is invalid.");
+            return value;
+        }
+        byte[] random = new byte[16];
+        new SecureRandom().nextBytes(random);
+        String value = "N3D-" + toHex(random).toUpperCase(java.util.Locale.ROOT);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
+        byte[] encryptedBytes = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
+        boolean saved = prefs.edit()
+                .putString(UNIQUE_CODE_IV, Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                .putString(UNIQUE_CODE_CIPHER, Base64.encodeToString(encryptedBytes, Base64.NO_WRAP))
+                .commit();
+        if (!saved) throw new IllegalStateException("Unable to persist installation Unique Code.");
+        return value;
+    }
+
+    private String decryptStoredValue(String iv, String encrypted) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)));
+        return new String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)), StandardCharsets.UTF_8);
     }
 
     private String parseLegacyUuid(String value) {
@@ -868,6 +916,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final class Identity {
         final String installationId;
         final String credential;
-        Identity(String id, String secret) { installationId = id; credential = secret; }
+        final String uniqueCode;
+        Identity(String id, String secret, String code) { installationId = id; credential = secret; uniqueCode = code; }
     }
 }
