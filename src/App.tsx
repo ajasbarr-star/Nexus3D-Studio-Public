@@ -462,9 +462,18 @@ export default function App() {
       NexusDeviceIdentity.getDiagnosticsConnectionStatus().then(connection => {
         if (!active) return;
         const state = connection?.readyToSend ? 'READY TO SEND' : String(connection?.connectionStatus || 'WAITING');
+        setDiagnosticsConnection({
+          connectionStatus: state,
+          readyToSend: Boolean(connection?.readyToSend),
+          recordId: Number(connection?.recordId || 0),
+          pendingReports: Math.max(0, Number(connection?.pendingReports || 0)),
+        });
         setStatus(`Diagnostics: ${state} · Record ID: ${connection?.recordId || 'NOT RECEIVED YET'} · Pending: ${Math.max(0, Number(connection?.pendingReports || 0))}`);
       }).catch(() => {
-        if (active) setStatus('Diagnostics: WAITING · local reports remain queued');
+        if (active) {
+          setDiagnosticsConnection({ connectionStatus: 'WAITING', readyToSend: false, recordId: 0, pendingReports: 0 });
+          setStatus('Diagnostics: WAITING · local reports remain queued');
+        }
       });
     };
     refreshConnectionStatus();
@@ -1114,6 +1123,7 @@ export default function App() {
   const [fullscreen, setFullscreen] = useState(false);
   const [portrait, setPortrait] = useState(false);
   const [status, setStatus] = useState('Nothing selected');
+  const [diagnosticsConnection, setDiagnosticsConnection] = useState<{ connectionStatus: string; readyToSend: boolean; recordId: number; pendingReports: number }>({ connectionStatus: 'WAITING', readyToSend: false, recordId: 0, pendingReports: 0 });
   const [objectCount, setObjectCount] = useState(0);
   const [snapOn, setSnapOn] = useState(false);
   const [animOpen, setAnimOpen] = useState(false);
@@ -8540,6 +8550,11 @@ export default function App() {
           <button data-rit-action="TOGGLE_SNAP" className={'icon-btn ' + (snapOn ? 'active snap-active' : '')} onClick={toggleSnap} title="Toggle grid and angle snapping" disabled={cameraView}><Magnet size={16} /></button>
         </div>
         <div className="right-actions">
+          <span
+            className="diagnostics-connection-indicator"
+            title={`Diagnostics ${diagnosticsConnection.connectionStatus} · Record ID: ${diagnosticsConnection.recordId || 'NOT RECEIVED YET'} · Pending: ${diagnosticsConnection.pendingReports}`}
+            style={{ color: diagnosticsConnection.readyToSend ? '#5eead4' : '#fbbf24', fontSize: '9px', fontWeight: 700, whiteSpace: 'nowrap' }}
+          >{diagnosticsConnection.readyToSend ? 'DIAG: READY' : 'DIAG: WAIT'}</span>
           <span className="live-dot" /><span className="ready-label">LOCAL SCENE</span>
           <button className="icon-btn fullscreen-btn" onClick={enterFullscreen} title={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}><Maximize size={16} /></button>
         </div>
