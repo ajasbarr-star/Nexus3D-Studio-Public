@@ -316,8 +316,8 @@ test('all five RDS TXT files identify APK version, APK build number, and GitHub 
     metadata: { appVersion: '1.0.755', buildNumber: '947', githubActionRunNumber: '470' }
   });
   for (const [name, content] of Object.entries(files)) {
-    assert.match(content, /APK Version: 1\\.0\\.755/, name);
-    assert.match(content, /APK Build No\\.: 947/, name);
-    assert.match(content, /GitHub Action Run No\\.: 470/, name);
+    assert.match(content, /APK Version: 1\.0\.755/, name);
+    assert.match(content, /APK Build No\.: 947/, name);
+    assert.match(content, /GitHub Action Run No\.: 470/, name);
   }
 });
