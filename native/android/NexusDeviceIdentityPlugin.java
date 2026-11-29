@@ -229,7 +229,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
 
     private boolean hasAnyIdentityState(SharedPreferences prefs) {
         return prefs.contains(ID) || prefs.contains(SECRET_IV) || prefs.contains(SECRET_CIPHER)
-                || prefs.contains(UNIQUE_CODE_IV) || prefs.contains(UNIQUE_CODE_CIPHER);
+                || prefs.contains(UNIQUE_CODE_IV) || prefs.contains(UNIQUE_CODE_CIPHER)
+                || prefs.contains(REGISTERED);
     }
 
     private Bundle consumeDiagnosticsRecoveryGrant(String deviceId) {
