@@ -556,7 +556,6 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 ? source.optJSONObject("details").toString() : source.optString("details", "");
         JSONObject detailsEnvelope = new JSONObject();
         detailsEnvelope.put("deviceId", deviceId);
-        detailsEnvelope.put("uniqueCode", getOrCreateUniqueCode(prefs));
         detailsEnvelope.put("appVersion", prefs.getString(APP_VERSION, "unknown"));
         detailsEnvelope.put("buildNumber", source.optLong("buildNumber", prefs.getLong(APP_BUILD_NUMBER, 0L)));
         int payloadLength = rawDetails.length();
@@ -817,8 +816,6 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         formatter.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
         JSONObject event = new JSONObject();
         event.put("eventId", stored.optString("eventId"));
-        event.put("deviceId", stored.optString("deviceId", ""));
-        event.put("uniqueCode", stored.optString("uniqueCode", ""));
         event.put("sessionId", stored.optString("sessionId", "UNASSIGNED_SESSION"));
         event.put("sequence", stored.optLong("sequence", 0));
         event.put("schemaVersion", stored.optInt("schemaVersion", 1));
