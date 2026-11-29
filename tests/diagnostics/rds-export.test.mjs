@@ -306,3 +306,18 @@ test('RIT Full_Report includes measured camera movement and frame performance me
   assert.match(report, /jitter std-dev 1.2 ms/);
   assert.match(report, /Dropped-frame estimate: 1 estimated frame/);
 });
+
+
+test('all five RDS TXT files identify APK version, APK build number, and GitHub Actions run number', () => {
+  const files = buildRdsExportFiles({
+    tool: 'Runtime',
+    fullReport: 'Runtime report',
+    entries: [],
+    metadata: { appVersion: '1.0.755', buildNumber: '947', githubActionRunNumber: '470' }
+  });
+  for (const [name, content] of Object.entries(files)) {
+    assert.match(content, /APK Version: 1\\.0\\.755/, name);
+    assert.match(content, /APK Build No\\.: 947/, name);
+    assert.match(content, /GitHub Action Run No\\.: 470/, name);
+  }
+});
