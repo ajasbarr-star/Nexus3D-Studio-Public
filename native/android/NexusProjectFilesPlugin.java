@@ -38,8 +38,10 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 @CapacitorPlugin(name = "NexusProjectFiles")
 public class NexusProjectFilesPlugin extends Plugin {
     private static final String PREFS = "nexus_project_file_destinations";
-    // SAF providers can be slow; keep project staging, writes, and verification off the UI thread.
+    // Project-file operations remain serialized independently from RDS ZIP exports.
     private final ExecutorService projectIo = Executors.newSingleThreadExecutor();
+    // A blocked MediaStore provider must not stall project save/load or other RDS tool exports.
+    private final ExecutorService rdsExportIo = Executors.newCachedThreadPool();
 
     @PluginMethod
     public void getNativeStartupTiming(PluginCall call) {
@@ -414,7 +416,7 @@ public class NexusProjectFilesPlugin extends Plugin {
             call.reject("Direct Documents/Nexus3D ZIP saving requires Android 10 or newer");
             return;
         }
-        projectIo.execute(() -> {
+        rdsExportIo.execute(() -> {
             Uri uri = null;
             String stage = "decode ZIP data";
             String verifiedName = null;
@@ -497,21 +499,19 @@ public class NexusProjectFilesPlugin extends Plugin {
                 call.resolve(response);
             } catch (Exception error) {
                 String diagnosticUri = uri == null ? "no MediaStore URI created" : uri.toString();
-                String preserveNote = "no file was created";
+                String cleanupNote = "no destination file was created";
                 if (uri != null) {
                     try {
-                        ContentValues preserve = new ContentValues();
-                        preserve.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                        int published = getContext().getContentResolver().update(uri, preserve, null, null);
-                        preserveNote = published == 1
-                            ? "partial file preserved for diagnosis; inspect its ZIP validity before use"
-                            : "partial file remains unpublished in Android pending storage";
-                    } catch (Exception preserveError) {
-                        preserveNote = "partial file could not be published: " + preserveError.getMessage();
+                        int deleted = getContext().getContentResolver().delete(uri, null, null);
+                        cleanupNote = deleted > 0
+                            ? "incomplete ZIP removed from Documents/Nexus3D"
+                            : "incomplete ZIP could not be removed and remains unpublished";
+                    } catch (Exception cleanupError) {
+                        cleanupNote = "incomplete ZIP cleanup failed: " + cleanupError.getMessage();
                     }
                 }
                 call.reject("RDS ZIP failed at stage [" + stage + "]: " + error.getClass().getSimpleName()
-                    + ": " + error.getMessage() + "; " + preserveNote + "; MediaStore URI: " + diagnosticUri, error);
+                    + ": " + error.getMessage() + "; " + cleanupNote + "; MediaStore URI: " + diagnosticUri, error);
             }
         });
     }
