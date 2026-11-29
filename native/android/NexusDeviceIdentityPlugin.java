@@ -136,7 +136,11 @@ public class NexusDeviceIdentityPlugin extends Plugin {
 
     /** Restore is possible only with a one-time grant prepared by the signed Diagnostics APK. */
     @PluginMethod
-    public synchronized void restoreExistingIdentity(PluginCall call) {
+    public void restoreExistingIdentity(PluginCall call) {
+        registrationExecutor.execute(() -> restoreExistingIdentityOnWorker(call));
+    }
+
+    private synchronized void restoreExistingIdentityOnWorker(PluginCall call) {
         HttpURLConnection connection = null;
         try {
             SharedPreferences prefs = preferences();
