@@ -299,6 +299,7 @@ export default function App() {
   const runtimeAppVersion = String(import.meta.env.VITE_APP_VERSION || 'UNKNOWN_VERSION');
   const [identityChoiceRequired, setIdentityChoiceRequired] = useState(false);
   const [recoveryDeviceId, setRecoveryDeviceId] = useState('');
+  const [confirmClearDataRestore, setConfirmClearDataRestore] = useState(false);
   const [identityActionBusy, setIdentityActionBusy] = useState(false);
   const [identityActionError, setIdentityActionError] = useState('');
   useEffect(() => {
@@ -8468,6 +8469,7 @@ export default function App() {
       rdsRecordingControllerRef.current?.setDeviceId?.(canonical);
       setIdentityChoiceRequired(false);
       setRecoveryDeviceId('');
+      setConfirmClearDataRestore(false);
       diagnosticSinkRef.current('INFO', 'Device Identity', mode === 'restore' ? 'EXISTING_INSTALLATION_RESTORED' : 'NEW_INSTALLATION_REGISTERED', JSON.stringify({
         deviceId: canonical,
         registered: Boolean(identity.registered),
@@ -9177,9 +9179,13 @@ export default function App() {
           <label style={{display:'block',fontSize:13,margin:'14px 0 6px'}}>Existing Device ID</label>
           <input value={recoveryDeviceId} onChange={event=>setRecoveryDeviceId(event.target.value)} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" autoCapitalize="none" autoCorrect="off" spellCheck={false} style={{width:'100%',boxSizing:'border-box',padding:12,borderRadius:8,border:'1px solid #526174',background:'#080e17',color:'#fff'}}/>
           <p style={{fontSize:12,color:'#aebdce',lineHeight:1.45}}>Restore keeps the original Device ID and Unique Code, and securely rotates the cloud credential. The recovery grant expires after 5 minutes and can be used once. If you uninstalled and reinstalled Nexus3D, choose Register as a New Installation instead.</p>
+          <label style={{display:'flex',alignItems:'flex-start',gap:9,fontSize:12,lineHeight:1.45,margin:'10px 0',color:'#d9e4ef'}}>
+            <input type="checkbox" checked={confirmClearDataRestore} onChange={event=>setConfirmClearDataRestore(event.target.checked)} style={{marginTop:2}}/>
+            I cleared Nexus3D Editor app data only. I did not uninstall and reinstall the Editor APK.
+          </label>
           {identityActionError && <p role="alert" style={{color:'#ff9b9b',fontSize:13}}>{identityActionError}</p>}
           <div style={{display:'flex',flexWrap:'wrap',gap:8,marginTop:14}}>
-            <button type="button" disabled={identityActionBusy || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(recoveryDeviceId.trim())} onClick={()=>void completeIdentitySetup('restore')} style={{flex:'1 1 180px',padding:12,borderRadius:8,border:0,background:'#3c8d83',color:'#fff',fontWeight:700,opacity:identityActionBusy?0.6:1}}>{identityActionBusy?'Please wait…':'Restore Existing Device'}</button>
+            <button type="button" disabled={identityActionBusy || !confirmClearDataRestore || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(recoveryDeviceId.trim())} onClick={()=>void completeIdentitySetup('restore')} style={{flex:'1 1 180px',padding:12,borderRadius:8,border:0,background:'#3c8d83',color:'#fff',fontWeight:700,opacity:identityActionBusy?0.6:1}}>{identityActionBusy?'Please wait…':'Restore Existing Device'}</button>
             <button type="button" disabled={identityActionBusy} onClick={()=>void completeIdentitySetup('new')} style={{flex:'1 1 180px',padding:12,borderRadius:8,border:'1px solid #64748b',background:'#202b39',color:'#fff'}}>{identityActionBusy?'Please wait…':'Register as New Installation'}</button>
           </div>
           <p style={{fontSize:11,color:'#93a2b5',marginBottom:0}}>If Diagnostics data or its Android Keystore key was also cleared, local recovery is unavailable. No replacement identity is created until you explicitly choose New Installation.</p>
