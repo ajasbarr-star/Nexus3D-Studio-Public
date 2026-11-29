@@ -21,6 +21,7 @@ on:
       - repair/rds-full-capture-20261128
       - fix/github-action-run-labels-rds-20261129
       - fix/diagnostics-unique-code-bridge-20261129
+      - feature/shared-identity-realtime-bridge-20261129
   workflow_dispatch:
 
 concurrency:
