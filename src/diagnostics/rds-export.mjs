@@ -204,11 +204,18 @@ export function buildRdsExportFiles({ tool, fullReport, entries = [], metadata =
     ...Object.entries({ tool, ...metadata }).map(([key, value]) =>
       key + ': ' + (typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')))
   ].join('\n');
+  const identityHeader = [
+    'NEXUS3D APK / GITHUB ACTION IDENTITY',
+    'APK Version: ' + String(metadata.appVersion ?? 'UNKNOWN_VERSION'),
+    'APK Build No.: ' + String(metadata.buildNumber ?? 'UNKNOWN_BUILD'),
+    'GitHub Action Run No.: ' + String(metadata.githubActionRunNumber ?? 'UNKNOWN_RUN'),
+    ''
+  ].join('\n');
   return {
-    'Full_Report.txt': completeReport,
-    'Errors.txt': errorLines.length ? errorLines.join('\n') : 'No ERROR or FATAL entries were captured for this tool.\n',
-    'Warnings.txt': warningLines.length ? warningLines.join('\n') : 'No WARN or WARNING entries were captured for this tool.\n',
-    'Summary.txt': summary,
-    'Metadata.txt': metadataText
+    'Full_Report.txt': identityHeader + completeReport,
+    'Errors.txt': identityHeader + (errorLines.length ? errorLines.join('\n') : 'No ERROR or FATAL entries were captured for this tool.\n'),
+    'Warnings.txt': identityHeader + (warningLines.length ? warningLines.join('\n') : 'No WARN or WARNING entries were captured for this tool.\n'),
+    'Summary.txt': identityHeader + summary,
+    'Metadata.txt': identityHeader + metadataText
   };
 }
