@@ -69,6 +69,28 @@ jobs:
       - name: Generate native Android project
         run: npx cap add android
 
+      - name: Declare Nexus3D Diagnostics provider visibility
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+          android_ns = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", android_ns)
+          queries = root.find("queries")
+          if queries is None:
+              queries = ET.Element("queries")
+              root.insert(list(root).index(root.find("application")), queries)
+          authorities = {"com.nexus3d.diagnostics.bridge", "com.nexus3d.diagnostics.debug.bridge"}
+          existing = {item.get("{" + android_ns + "}authorities") for item in queries.findall("provider")}
+          for authority in sorted(authorities - existing):
+              ET.SubElement(queries, "provider", {"{" + android_ns + "}authorities": authority})
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+          print("Declared Diagnostics provider visibility:", ", ".join(sorted(authorities)))
+          PY
       - name: Apply Nexus3D Test native activity and plugin
         run: |
           TEST_JAVA_DIR="android/app/src/main/java/com/nexus3d/studio/test"
