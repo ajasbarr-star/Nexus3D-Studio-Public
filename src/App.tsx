@@ -175,7 +175,9 @@ function BufferedNumberInput({ value, step = 0.1, disabled = false, ariaLabel, o
 }
 
 const NexusDeviceIdentity = registerPlugin<{
-  getOrCreateIdentity(options: { legacyDeviceId: string }): Promise<{ deviceId: string; registered: boolean; cloudConsent: boolean }>;
+  getOrCreateIdentity(options: { legacyDeviceId: string }): Promise<{ deviceId?: string; registered: boolean; cloudConsent: boolean; identityRequired?: boolean }>;
+  registerNewInstallation(): Promise<{ deviceId: string; registered: boolean; cloudConsent: boolean }>;
+  restoreExistingIdentity(options: { deviceId: string }): Promise<{ deviceId: string; registered: boolean; cloudConsent: boolean }>;
   enqueueRdsEvents(options: { deviceId: string; eventsJson: string }): Promise<{ accepted: number; acknowledged: number; pending: number; cloudPending?: number; cloudConsent?: boolean; cloudQueueFull?: boolean; cloudQueuePersisted?: boolean }>;
   flushRdsOutbox(): Promise<{ acknowledged: number; pending: number; cloudPending?: number; cloudConsent?: boolean }>;
   requestCloudConsent(): Promise<{ enabled: boolean; alreadyDecided: boolean }>;
@@ -295,6 +297,10 @@ export default function App() {
   const runtimeBuildNumber = String(import.meta.env.VITE_BUILD_NUMBER || 'UNKNOWN_BUILD');
   const runtimeGithubActionRunNumber = String(import.meta.env.VITE_GITHUB_ACTION_RUN_NUMBER || 'UNKNOWN_RUN');
   const runtimeAppVersion = String(import.meta.env.VITE_APP_VERSION || 'UNKNOWN_VERSION');
+  const [identityChoiceRequired, setIdentityChoiceRequired] = useState(false);
+  const [recoveryDeviceId, setRecoveryDeviceId] = useState('');
+  const [identityActionBusy, setIdentityActionBusy] = useState(false);
+  const [identityActionError, setIdentityActionError] = useState('');
   useEffect(() => {
     const tracker = createInteractionTracker({
       now: () => performance.now(),
@@ -460,6 +466,13 @@ export default function App() {
     NexusDeviceIdentity.getOrCreateIdentity({ legacyDeviceId: runtimeDeviceIdRef.current })
       .then(identity => {
         if (!active) return;
+        if (identity?.identityRequired) {
+          nativeIdentityReadyRef.current = false;
+          runtimeDeviceIdRef.current = 'UNKNOWN_DEVICE_ID';
+          rdsRecordingControllerRef.current?.setDeviceId?.('UNKNOWN_DEVICE_ID');
+          setIdentityChoiceRequired(true);
+          return;
+        }
         const canonical = String(identity?.deviceId || '').toLowerCase();
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(canonical)) {
           throw new Error('Native identity provider returned an invalid installation UUID.');
@@ -8437,6 +8450,42 @@ export default function App() {
 
 
 
+  const completeIdentitySetup = async (mode: 'restore' | 'new') => {
+    if (identityActionBusy) return;
+    setIdentityActionBusy(true);
+    setIdentityActionError('');
+    try {
+      const identity = mode === 'restore'
+        ? await NexusDeviceIdentity.restoreExistingIdentity({ deviceId: recoveryDeviceId.trim().toLowerCase() })
+        : await NexusDeviceIdentity.registerNewInstallation();
+      const canonical = String(identity?.deviceId || '').toLowerCase();
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(canonical)) {
+        throw new Error('Native identity provider did not confirm a valid installation UUID.');
+      }
+      runtimeDeviceIdRef.current = canonical;
+      nativeIdentityReadyRef.current = true;
+      try { localStorage.setItem('nexus3d_installation_device_id_v1', 'N3D-' + canonical); } catch { /* native identity remains authoritative */ }
+      rdsRecordingControllerRef.current?.setDeviceId?.(canonical);
+      setIdentityChoiceRequired(false);
+      setRecoveryDeviceId('');
+      diagnosticSinkRef.current('INFO', 'Device Identity', mode === 'restore' ? 'EXISTING_INSTALLATION_RESTORED' : 'NEW_INSTALLATION_REGISTERED', JSON.stringify({
+        deviceId: canonical,
+        registered: Boolean(identity.registered),
+        cloudConsent: Boolean(identity.cloudConsent),
+        source: mode === 'restore' ? 'AUTHENTICATED_DIAGNOSTICS_RECOVERY' : 'USER_CONFIRMED_NEW_INSTALLATION'
+      }));
+      void flushPendingRdsIpcEvents();
+      void NexusDeviceIdentity.requestCloudConsent().catch(error => {
+        console.warn('[Nexus3D Diagnostics] Cloud registration remains disabled or deferred:', error);
+      });
+      void NexusDeviceIdentity.flushRdsOutbox().catch(error => console.warn('[Nexus3D IPC] Pending RDS delivery will retry on next foreground:', error));
+    } catch (error) {
+      setIdentityActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIdentityActionBusy(false);
+    }
+  };
+
   return (
     <main className={'editor-shell' + (riggingView ? ' rigging-mode' : '') + (animationMode ? ' animation-mode' : '')}>
 
@@ -9121,6 +9170,21 @@ export default function App() {
       
 
       {showInstall && !Capacitor.isNativePlatform() && !portrait && !window.matchMedia('(display-mode: standalone)').matches && <div className="install-backdrop"><section className="install-card" role="dialog" aria-modal="true" aria-labelledby="install-title"><div className="install-icon"><Download size={19} /></div><button className="install-close" aria-label="Later" onClick={() => { setShowInstall(false); sessionStorage.setItem('nexus3d-install-dismissed', '1'); }}><X size={14} /></button><small>NEXUS3D / APP INSTALLER</small><h2 id="install-title">Install Nexus3D App / APK for fullscreen desktop-like experience?</h2><p>Install the web app for a cleaner standalone workspace. Android APK is not generated by this web install prompt.</p><div className="install-actions"><button className="install-later" onClick={() => { setShowInstall(false); sessionStorage.setItem('nexus3d-install-dismissed', '1'); }}>Later</button><button className="install-now" onClick={async () => { if (installPrompt && typeof installPrompt.prompt === 'function') { await installPrompt.prompt(); const choice = await installPrompt.userChoice; setStatus(choice?.outcome === 'accepted' ? 'Install accepted' : 'Install dismissed'); setInstallPrompt(null); setShowInstall(false); } else { setStatus('Use your browser menu: Install app / Add to Home screen'); setShowInstall(false); } }}><Download size={13} /> Install</button></div></section></div>}
+      {identityChoiceRequired && <div role="presentation" style={{position:'fixed',inset:0,zIndex:100000,display:'grid',placeItems:'center',padding:18,background:'rgba(0,0,0,.82)'}}>
+        <section role="dialog" aria-modal="true" aria-labelledby="identity-recovery-title" style={{width:'min(520px,100%)',maxHeight:'90vh',overflowY:'auto',padding:20,borderRadius:16,border:'1px solid #526174',background:'#101722',color:'#edf3fa',boxShadow:'0 20px 70px rgba(0,0,0,.55)'}}>
+          <h2 id="identity-recovery-title" style={{margin:'0 0 10px',fontSize:20}}>Nexus3D Device Identity</h2>
+          <p style={{lineHeight:1.5}}>Walang naka-save na installation identity sa Editor app. Kung Clear Data ang ginawa mo at nandoon pa ang Diagnostics app sa parehong phone, pumunta muna sa Diagnostics → Device Inventory → piliin ang dating device → <strong>Prepare Restore</strong>. Pagkatapos, ilagay dito ang eksaktong Device ID.</p>
+          <label style={{display:'block',fontSize:13,margin:'14px 0 6px'}}>Existing Device ID</label>
+          <input value={recoveryDeviceId} onChange={event=>setRecoveryDeviceId(event.target.value)} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" autoCapitalize="none" autoCorrect="off" spellCheck={false} style={{width:'100%',boxSizing:'border-box',padding:12,borderRadius:8,border:'1px solid #526174',background:'#080e17',color:'#fff'}}/>
+          <p style={{fontSize:12,color:'#aebdce',lineHeight:1.45}}>Restore keeps the original Device ID and Unique Code, and securely rotates the cloud credential. The recovery grant expires after 5 minutes and can be used once.</p>
+          {identityActionError && <p role="alert" style={{color:'#ff9b9b',fontSize:13}}>{identityActionError}</p>}
+          <div style={{display:'flex',flexWrap:'wrap',gap:8,marginTop:14}}>
+            <button type="button" disabled={identityActionBusy || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(recoveryDeviceId.trim())} onClick={()=>void completeIdentitySetup('restore')} style={{flex:'1 1 180px',padding:12,borderRadius:8,border:0,background:'#3c8d83',color:'#fff',fontWeight:700,opacity:identityActionBusy?0.6:1}}>{identityActionBusy?'Please wait…':'Restore Existing Device'}</button>
+            <button type="button" disabled={identityActionBusy} onClick={()=>void completeIdentitySetup('new')} style={{flex:'1 1 180px',padding:12,borderRadius:8,border:'1px solid #64748b',background:'#202b39',color:'#fff'}}>{identityActionBusy?'Please wait…':'Register as New Installation'}</button>
+          </div>
+          <p style={{fontSize:11,color:'#93a2b5',marginBottom:0}}>If Diagnostics data or its Android Keystore key was also cleared, local recovery is unavailable. No replacement identity is created until you explicitly choose New Installation.</p>
+        </section>
+      </div>}
       {portrait && <div className="rotate-overlay"><div className="rotate-card"><div className="rotate-icon"><Rotate3D size={35} /></div><strong>Please rotate your device to Landscape Mode to use Nexus3D</strong><p>Nexus3D is optimized for a widescreen workspace.</p><div className="rotate-phone"><span /></div></div></div>}
     </main>
   );
