@@ -1,5 +1,5 @@
 name: Nexus3D Test Android APK
-# Identity recovery feature branch; preserves the verified RDS/DFI regression gates.
+# Final identity recovery candidate includes partial-state fail-closed guard and verified RDS/DFI regression gates.
 
 on:
   push:
