@@ -175,7 +175,8 @@ function BufferedNumberInput({ value, step = 0.1, disabled = false, ariaLabel, o
 }
 
 const NexusDeviceIdentity = registerPlugin<{
-  getOrCreateIdentity(options: { legacyDeviceId: string }): Promise<{ deviceId: string; registered: boolean; cloudConsent: boolean }>;
+  getOrCreateIdentity(options: { legacyDeviceId: string }): Promise<{ deviceId: string; uniqueCode: string; registered: boolean; cloudConsent: boolean }>;
+  getDiagnosticsConnectionStatus(): Promise<{ connectionStatus: 'ACTIVE' | 'WAITING' | 'OFFLINE' | 'IDENTITY_UNAVAILABLE'; readyToSend: boolean; recordId: number; lastAckAt: number; pendingReports: number }>;
   enqueueRdsEvents(options: { deviceId: string; eventsJson: string }): Promise<{ accepted: number; acknowledged: number; pending: number; cloudPending?: number; cloudConsent?: boolean; cloudQueueFull?: boolean; cloudQueuePersisted?: boolean }>;
   flushRdsOutbox(): Promise<{ acknowledged: number; pending: number; cloudPending?: number; cloudConsent?: boolean }>;
   requestCloudConsent(): Promise<{ enabled: boolean; alreadyDecided: boolean }>;
@@ -454,6 +455,22 @@ export default function App() {
     buildNumber: runtimeBuildNumber,
     deviceId: Capacitor.isNativePlatform() ? 'UNKNOWN_DEVICE_ID' : runtimeDeviceIdRef.current,
   });
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true;
+    const refreshConnectionStatus = () => {
+      NexusDeviceIdentity.getDiagnosticsConnectionStatus().then(connection => {
+        if (!active) return;
+        const state = connection?.readyToSend ? 'READY TO SEND' : String(connection?.connectionStatus || 'WAITING');
+        setStatus(`Diagnostics: ${state} · Record ID: ${connection?.recordId || 'NOT RECEIVED YET'} · Pending: ${Math.max(0, Number(connection?.pendingReports || 0))}`);
+      }).catch(() => {
+        if (active) setStatus('Diagnostics: WAITING · local reports remain queued');
+      });
+    };
+    refreshConnectionStatus();
+    const timer = window.setInterval(refreshConnectionStatus, 5000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     let active = true;
