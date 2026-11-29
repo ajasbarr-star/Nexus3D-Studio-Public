@@ -176,7 +176,7 @@ function BufferedNumberInput({ value, step = 0.1, disabled = false, ariaLabel, o
 
 const NexusDeviceIdentity = registerPlugin<{
   getOrCreateIdentity(options: { legacyDeviceId: string }): Promise<{ deviceId: string; uniqueCode: string; registered: boolean; cloudConsent: boolean }>;
-  getDiagnosticsConnectionStatus(): Promise<{ connectionStatus: 'ACTIVE' | 'WAITING' | 'OFFLINE' | 'IDENTITY_UNAVAILABLE'; readyToSend: boolean; recordId: number; lastAckAt: number; pendingReports: number }>;
+  getDiagnosticsConnectionStatus(): Promise<{ connectionStatus: 'ACTIVE' | 'WAITING' | 'OFFLINE' | 'IDENTITY_UNAVAILABLE'; readyToSend: boolean; recordId: number; lastAckAt: number; lastError: string; pendingReports: number }>;
   enqueueRdsEvents(options: { deviceId: string; eventsJson: string }): Promise<{ accepted: number; acknowledged: number; pending: number; cloudPending?: number; cloudConsent?: boolean; cloudQueueFull?: boolean; cloudQueuePersisted?: boolean }>;
   flushRdsOutbox(): Promise<{ acknowledged: number; pending: number; cloudPending?: number; cloudConsent?: boolean }>;
   requestCloudConsent(): Promise<{ enabled: boolean; alreadyDecided: boolean }>;
@@ -466,12 +466,13 @@ export default function App() {
           connectionStatus: state,
           readyToSend: Boolean(connection?.readyToSend),
           recordId: Number(connection?.recordId || 0),
+          lastError: String(connection?.lastError || ''),
           pendingReports: Math.max(0, Number(connection?.pendingReports || 0)),
         });
-        setStatus(`Diagnostics: ${state} · Record ID: ${connection?.recordId || 'NOT RECEIVED YET'} · Pending: ${Math.max(0, Number(connection?.pendingReports || 0))}`);
+        setStatus(`Diagnostics: ${state} · Record ID: ${connection?.recordId || 'NOT RECEIVED YET'} · Pending: ${Math.max(0, Number(connection?.pendingReports || 0))}${connection?.lastError ? ` · IPC: ${connection.lastError}` : ''}`);
       }).catch(() => {
         if (active) {
-          setDiagnosticsConnection({ connectionStatus: 'WAITING', readyToSend: false, recordId: 0, pendingReports: 0 });
+          setDiagnosticsConnection({ connectionStatus: 'WAITING', readyToSend: false, recordId: 0, lastError: 'STATUS_READ_FAILED', pendingReports: 0 });
           setStatus('Diagnostics: WAITING · local reports remain queued');
         }
       });
@@ -1123,7 +1124,7 @@ export default function App() {
   const [fullscreen, setFullscreen] = useState(false);
   const [portrait, setPortrait] = useState(false);
   const [status, setStatus] = useState('Nothing selected');
-  const [diagnosticsConnection, setDiagnosticsConnection] = useState<{ connectionStatus: string; readyToSend: boolean; recordId: number; pendingReports: number }>({ connectionStatus: 'WAITING', readyToSend: false, recordId: 0, pendingReports: 0 });
+  const [diagnosticsConnection, setDiagnosticsConnection] = useState<{ connectionStatus: string; readyToSend: boolean; recordId: number; pendingReports: number }>({ connectionStatus: 'WAITING', readyToSend: false, recordId: 0, lastError: '', pendingReports: 0 });
   const [objectCount, setObjectCount] = useState(0);
   const [snapOn, setSnapOn] = useState(false);
   const [animOpen, setAnimOpen] = useState(false);
@@ -8552,7 +8553,7 @@ export default function App() {
         <div className="right-actions">
           <span
             className="diagnostics-connection-indicator"
-            title={`Diagnostics ${diagnosticsConnection.connectionStatus} · Record ID: ${diagnosticsConnection.recordId || 'NOT RECEIVED YET'} · Pending: ${diagnosticsConnection.pendingReports}`}
+            title={`Diagnostics ${diagnosticsConnection.connectionStatus} · Record ID: ${diagnosticsConnection.recordId || 'NOT RECEIVED YET'} · Pending: ${diagnosticsConnection.pendingReports} · IPC: ${diagnosticsConnection.lastError || 'NO ERROR'}`}
             style={{ color: diagnosticsConnection.readyToSend ? '#5eead4' : '#fbbf24', fontSize: '9px', fontWeight: 700, whiteSpace: 'nowrap' }}
           >{diagnosticsConnection.readyToSend ? 'DIAG: READY' : 'DIAG: WAIT'}</span>
           <span className="live-dot" /><span className="ready-label">LOCAL SCENE</span>
