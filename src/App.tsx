@@ -543,7 +543,8 @@ export default function App() {
   ritCaptureEnabledRef.current = ritCaptureEnabled;
   const [rdsPanelWidth, setRdsPanelWidth] = useState(() => Math.min(360, Math.max(280, window.innerWidth - 18)));
   const [rdsPanelHeight, setRdsPanelHeight] = useState(() => Math.min(Math.round(window.innerHeight * 0.48), Math.max(1, window.innerHeight - 76)));
-  const [rdsExportBusy, setRdsExportBusy] = useState(false);
+  const [rdsExportBusyByTool, setRdsExportBusyByTool] = useState<Record<string, boolean>>({});
+  const rdsExportLocksRef = useRef(new Set<string>());
   const [rdsExportTool, setRdsExportTool] = useState('');
   const [rdsExportProgress, setRdsExportProgress] = useState(0);
   const [rdsExportPhase, setRdsExportPhase] = useState<'idle' | 'building' | 'saving' | 'verifying' | 'passed' | 'done' | 'failed'>('idle');
@@ -742,10 +743,11 @@ export default function App() {
   const resumeLogcat = () => setLogcatPaused(false);
   const refreshLogcat = () => { flush(); setStatus('LogCat refreshed'); };
   const exportRdsToolZip = async (tool: string) => {
-    if (rdsExportBusy) return;
+    if (rdsExportLocksRef.current.has(tool)) return;
     // Capture once at invocation so filename and Metadata.txt describe the exact export execution time.
     const generatedAt = new Date().toISOString();
-    setRdsExportBusy(true);
+    rdsExportLocksRef.current.add(tool);
+    setRdsExportBusyByTool(current => ({ ...current, [tool]: true }));
     setRdsExportTool(tool);
     setRdsExportProgress(0);
     setRdsExportPhase('building');
@@ -955,8 +957,20 @@ export default function App() {
           metadata => setRdsExportProgress(Math.min(85, Math.floor(metadata.percent * 0.85)))
         );
         setRdsExportPhase('saving');
-        setRdsExportProgress(90);
-        const saved = await NexusProjectFiles.saveRdsArchive({ fileName: filename, base64 });
+        setRdsExportProgress(85);
+        let saveTimeoutId: ReturnType<typeof window.setTimeout> | null = null;
+        let saved: Awaited<ReturnType<typeof NexusProjectFiles.saveRdsArchive>>;
+        try {
+          saved = await Promise.race([
+            NexusProjectFiles.saveRdsArchive({ fileName: filename, base64 }),
+            new Promise<never>((_, reject) => {
+              saveTimeoutId = window.setTimeout(() => reject(new Error('Android ZIP save timed out after 60 seconds. The export lock was released; retry after checking Documents/Nexus3D.')), 60000);
+            })
+          ]);
+        } finally {
+          if (saveTimeoutId !== null) window.clearTimeout(saveTimeoutId);
+        }
+        setRdsExportProgress(92);
         const verifiedBytes = Number(saved.writtenBytes) || 0;
         setRdsExportPhase('verifying');
         setRdsExportProgress(94);
@@ -1017,7 +1031,8 @@ export default function App() {
       setStatus('RDS ZIP export failed · ' + message);
       diagnosticSinkRef.current('ERROR', 'RDS Export', tool + ' ZIP export failed', message);
     } finally {
-      setRdsExportBusy(false);
+      rdsExportLocksRef.current.delete(tool);
+      setRdsExportBusyByTool(current => ({ ...current, [tool]: false }));
     }
   };
     const [maintenanceBusy, setMaintenanceBusy] = useState(false);
@@ -8575,9 +8590,9 @@ export default function App() {
           </nav>
           <main className="rds-command-content">
             <div className="rds-content-heading"><div><span className="rds-eyebrow">DIAGNOSTIC WORKSPACE</span><h2>{rdsActiveTool === 'Overview' ? 'System Overview' : rdsActiveTool}</h2></div><div className="rds-content-heading-actions"><span className="rds-session-chip">SESSION ACTIVE</span><button type="button" className={"rds-tool-button " + (rdsRecordingControllerRef.current.isAnalysisEnabled(rdsActiveTool) ? "active" : "")} onClick={() => { const controller = rdsRecordingControllerRef.current; if (controller.isAnalysisEnabled(rdsActiveTool)) { interactionTrackerRef.current?.reset?.(); cameraInteractionTrackerRef.current?.reset?.(); controller.stopAnalysis(rdsActiveTool); setRdsSceneCaptureByTool(current => ({ ...current, [rdsActiveTool]: false })); if (rdsActiveTool === 'RIT Trace') { ritCaptureEnabledRef.current = false; setRitCaptureEnabled(false); } setStatus(rdsActiveTool + ' analysis recording stopped'); } else { if (rdsActiveTool === 'RIT Trace') clearInteractionTraceLogs(); interactionTrackerRef.current?.reset?.(); cameraInteractionTrackerRef.current?.reset?.(); // Analysis is local-first: allow recording while native identity / Diagnostics APK is unavailable.
-                controller.startAnalysis(rdsActiveTool); setRdsSceneCaptureByTool(current => ({ ...current, [rdsActiveTool]: false })); if (rdsActiveTool === 'RIT Trace') { ritCaptureEnabledRef.current = true; setRitCaptureEnabled(true); } setStatus(rdsActiveTool + ' analysis recording started'); } }} title="Start or stop recording for this RDS tool" aria-label="Run Analysis">{rdsRecordingControllerRef.current.isAnalysisEnabled(rdsActiveTool) ? <Pause size={15}/> : <Activity size={15}/>}</button><button type="button" className={"rds-tool-button " + (rdsSceneCaptureByTool[rdsActiveTool] ? "active" : "")} disabled={!rdsRecordingControllerRef.current.isAnalysisEnabled(rdsActiveTool)} onClick={() => { const controller = rdsRecordingControllerRef.current; const next = !controller.isSceneCaptureEnabled(rdsActiveTool); controller.setSceneCapture(rdsActiveTool, next); setRdsSceneCaptureByTool(current => ({ ...current, [rdsActiveTool]: next })); if (next) { const snapshot = getSceneVerificationSnapshot(); controller.captureScene(rdsActiveTool, snapshot); setStatus(rdsActiveTool + ' scene snapshot captured'); } else setStatus(rdsActiveTool + ' scene capture stopped'); }} title="Capture the current editor scene while this tool is recording" aria-label="Capture Scene"><ScanEye size={15}/></button><button type="button" className="rds-tool-button rds-export-zip-button" onClick={() => void exportRdsToolZip(rdsActiveTool)} disabled={rdsExportBusy} title={'Download ' + rdsActiveTool + ' report ZIP'} aria-label={'Download ' + rdsActiveTool + ' report ZIP'}><Download size={15}/></button></div></div>
+                controller.startAnalysis(rdsActiveTool); setRdsSceneCaptureByTool(current => ({ ...current, [rdsActiveTool]: false })); if (rdsActiveTool === 'RIT Trace') { ritCaptureEnabledRef.current = true; setRitCaptureEnabled(true); } setStatus(rdsActiveTool + ' analysis recording started'); } }} title="Start or stop recording for this RDS tool" aria-label="Run Analysis">{rdsRecordingControllerRef.current.isAnalysisEnabled(rdsActiveTool) ? <Pause size={15}/> : <Activity size={15}/>}</button><button type="button" className={"rds-tool-button " + (rdsSceneCaptureByTool[rdsActiveTool] ? "active" : "")} disabled={!rdsRecordingControllerRef.current.isAnalysisEnabled(rdsActiveTool)} onClick={() => { const controller = rdsRecordingControllerRef.current; const next = !controller.isSceneCaptureEnabled(rdsActiveTool); controller.setSceneCapture(rdsActiveTool, next); setRdsSceneCaptureByTool(current => ({ ...current, [rdsActiveTool]: next })); if (next) { const snapshot = getSceneVerificationSnapshot(); controller.captureScene(rdsActiveTool, snapshot); setStatus(rdsActiveTool + ' scene snapshot captured'); } else setStatus(rdsActiveTool + ' scene capture stopped'); }} title="Capture the current editor scene while this tool is recording" aria-label="Capture Scene"><ScanEye size={15}/></button><button type="button" className="rds-tool-button rds-export-zip-button" onClick={() => void exportRdsToolZip(rdsActiveTool)} disabled={Boolean(rdsExportBusyByTool[rdsActiveTool])} title={'Download ' + rdsActiveTool + ' report ZIP'} aria-label={'Download ' + rdsActiveTool + ' report ZIP'}><Download size={15}/></button></div></div>
             <section className="rds-verification-panel" aria-label={rdsActiveTool + ' ZIP verification'} aria-live="polite">
-              <div className="rds-verification-heading"><strong>ZIP VERIFICATION · {rdsActiveTool.toUpperCase()}</strong><span className={'rds-verification-phase phase-' + String(rdsVerificationByTool[rdsActiveTool]?.phase || 'NOT RUN').toLowerCase().replace(/[^a-z]+/g, '-')}>{rdsExportBusy && rdsExportTool === rdsActiveTool ? rdsExportPhase.toUpperCase() + ' ' + rdsExportProgress + '%' : rdsVerificationByTool[rdsActiveTool]?.phase || 'NOT RUN'}</span></div>
+              <div className="rds-verification-heading"><strong>ZIP VERIFICATION · {rdsActiveTool.toUpperCase()}</strong><span className={'rds-verification-phase phase-' + String(rdsVerificationByTool[rdsActiveTool]?.phase || 'NOT RUN').toLowerCase().replace(/[^a-z]+/g, '-')}>{rdsExportBusyByTool[rdsActiveTool] && rdsExportTool === rdsActiveTool ? rdsExportPhase.toUpperCase() + ' ' + rdsExportProgress + '%' : rdsVerificationByTool[rdsActiveTool]?.phase || 'NOT RUN'}</span></div>
               <div className="rds-verification-grid">
                 {[{label:'Filename',key:'filename'},{label:'Destination',key:'destination'},{label:'File Bytes',key:'bytes'},{label:'ZIP CRC32',key:'crc'},{label:'5 TXT Files',key:'files'},{label:'TXT Read-back',key:'readback'}].map(check => {
                   const value = rdsVerificationByTool[rdsActiveTool]?.[check.key] || 'NOT RUN';
