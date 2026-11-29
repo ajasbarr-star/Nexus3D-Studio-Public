@@ -362,14 +362,27 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         Bundle extras = new Bundle();
         extras.putString("deviceId", deviceId);
         extras.putString("uniqueCode", uniqueCode);
+        // Resolve each declared authority before calling it. ContentResolver.call()
+        // can also propagate IllegalArgumentException thrown by the remote provider;
+        // that is NOT the same as a missing provider and must not be mislabeled.
         String[] authorities = new String[] {
-            "content://com.nexus3d.diagnostics.bridge",
-            "content://com.nexus3d.diagnostics.debug.bridge"
+            "com.nexus3d.diagnostics.bridge",
+            "com.nexus3d.diagnostics.debug.bridge"
         };
         String lastError = "PROVIDER_NOT_FOUND";
         for (String authority : authorities) {
+            android.content.pm.ProviderInfo providerInfo =
+                context.getPackageManager().resolveContentProvider(authority, 0);
+            if (providerInfo == null) {
+                lastError = "PROVIDER_NOT_FOUND";
+                android.util.Log.w("NexusDeviceIdentity",
+                    "No visible installed Diagnostics provider for authority " + authority);
+                continue;
+            }
             try {
-                Bundle response = context.getContentResolver().call(Uri.parse(authority), "ping", null, extras);
+                Bundle response = context.getContentResolver().call(
+                    Uri.parse("content://" + authority), "ping", null, extras
+                );
                 if (response == null) { lastError = "EMPTY_PROVIDER_RESPONSE"; continue; }
                 if (response.getBoolean("ok", false) && response.getBoolean("authenticated", false)
                         && deviceId.equalsIgnoreCase(response.getString("deviceId", ""))
@@ -385,9 +398,10 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             } catch (SecurityException denied) {
                 lastError = "PROVIDER_ACCESS_DENIED";
                 android.util.Log.w("NexusDeviceIdentity", "Diagnostics IPC access denied for " + authority, denied);
-            } catch (IllegalArgumentException missing) {
-                lastError = "PROVIDER_NOT_FOUND";
-                android.util.Log.w("NexusDeviceIdentity", "Diagnostics IPC provider unavailable for " + authority, missing);
+            } catch (IllegalArgumentException rejected) {
+                lastError = "PROVIDER_REJECTED_REQUEST";
+                android.util.Log.w("NexusDeviceIdentity",
+                    "Installed Diagnostics provider rejected the heartbeat arguments for " + authority, rejected);
             } catch (Exception unavailable) {
                 lastError = "IPC_ERROR_" + unavailable.getClass().getSimpleName();
                 android.util.Log.w("NexusDeviceIdentity", "Diagnostics IPC heartbeat failed for " + authority, unavailable);
