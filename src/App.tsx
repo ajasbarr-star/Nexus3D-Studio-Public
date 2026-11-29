@@ -1124,7 +1124,7 @@ export default function App() {
   const [fullscreen, setFullscreen] = useState(false);
   const [portrait, setPortrait] = useState(false);
   const [status, setStatus] = useState('Nothing selected');
-  const [diagnosticsConnection, setDiagnosticsConnection] = useState<{ connectionStatus: string; readyToSend: boolean; recordId: number; pendingReports: number }>({ connectionStatus: 'WAITING', readyToSend: false, recordId: 0, lastError: '', pendingReports: 0 });
+  const [diagnosticsConnection, setDiagnosticsConnection] = useState<{ connectionStatus: string; readyToSend: boolean; recordId: number; lastError: string; pendingReports: number }>({ connectionStatus: 'WAITING', readyToSend: false, recordId: 0, lastError: '', pendingReports: 0 });
   const [objectCount, setObjectCount] = useState(0);
   const [snapOn, setSnapOn] = useState(false);
   const [animOpen, setAnimOpen] = useState(false);
