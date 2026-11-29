@@ -293,6 +293,7 @@ export default function App() {
   const runtimeDeviceIdRef = useRef<string>(getOrCreateDeviceId(localStorage));
   const nativeIdentityReadyRef = useRef<boolean>(!Capacitor.isNativePlatform());
   const runtimeBuildNumber = String(import.meta.env.VITE_BUILD_NUMBER || 'UNKNOWN_BUILD');
+  const runtimeGithubActionRunNumber = String(import.meta.env.VITE_GITHUB_ACTION_RUN_NUMBER || 'UNKNOWN_RUN');
   useEffect(() => {
     const tracker = createInteractionTracker({
       now: () => performance.now(),
@@ -906,7 +907,7 @@ export default function App() {
         tool, fullReport, entries,
         metadata: {
           generatedAt, app: 'Nexus3D', sessionId: RUNTIME_SESSION_ID,
-          buildNumber: runtimeBuildNumber, deviceId: runtimeDeviceIdRef.current,
+          buildNumber: runtimeBuildNumber, githubActionRunNumber: runtimeGithubActionRunNumber, deviceId: runtimeDeviceIdRef.current,
           sessionStartedAt: RUNTIME_SESSION_STARTED_AT, platform: Capacitor.getPlatform(),
           nativeApp: Capacitor.isNativePlatform(), online: navigator.onLine,
           userAgent: navigator.userAgent, eventCount: entries.length,
