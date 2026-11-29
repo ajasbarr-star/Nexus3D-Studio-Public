@@ -100,6 +100,10 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             result.put("registered", preferences().getBoolean(REGISTERED, false));
             result.put("cloudConsent", consent);
             call.resolve(result);
+            // Identity creation can race the Activity's first foreground heartbeat.
+            // Retry immediately once the canonical encrypted identity is available.
+            Context appContext = getContext().getApplicationContext();
+            PRESENCE_EXECUTOR.execute(() -> sendBridgeHeartbeat(appContext));
             if (consent && !preferences().getBoolean(REGISTERED, false)) {
                 registrationExecutor.execute(() -> registerWithBackend(identity));
             }
