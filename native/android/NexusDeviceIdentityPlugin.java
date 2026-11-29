@@ -90,23 +90,182 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     @PluginMethod
     public void getOrCreateIdentity(PluginCall call) {
         try {
-            String legacyId = call.getString("legacyDeviceId", "");
             cacheAppVersionMetadata(getContext().getApplicationContext());
-            Identity identity = loadOrCreate(getContext(), legacyId);
+            SharedPreferences prefs = preferences();
+            if (!hasAnyIdentityState(prefs)) {
+                JSObject choice = new JSObject();
+                choice.put("identityRequired", true);
+                choice.put("registered", false);
+                choice.put("cloudConsent", hasCurrentConsent(prefs));
+                call.resolve(choice);
+                return;
+            }
+            Identity identity = loadOrCreate(getContext(), "");
             JSObject result = new JSObject();
             result.put("deviceId", identity.installationId);
             result.put("uniqueCode", identity.uniqueCode);
-            boolean consent = hasCurrentConsent(preferences());
-            result.put("registered", preferences().getBoolean(REGISTERED, false));
+            boolean consent = hasCurrentConsent(prefs);
+            result.put("registered", prefs.getBoolean(REGISTERED, false));
             result.put("cloudConsent", consent);
             call.resolve(result);
-            if (consent && !preferences().getBoolean(REGISTERED, false)) {
+            if (consent && !prefs.getBoolean(REGISTERED, false)) {
                 registrationExecutor.execute(() -> registerWithBackend(identity));
             }
         } catch (Exception error) {
             android.util.Log.e("NexusDeviceIdentity", "Identity continuity check failed; refusing to generate a replacement.", error);
             call.reject("Existing Nexus3D installation identity is incomplete or unreadable. No replacement ID was created.", error);
         }
+    }
+
+    /** First-time enrollment is created only after the user explicitly chooses New Installation. */
+    @PluginMethod
+    public synchronized void registerNewInstallation(PluginCall call) {
+        try {
+            SharedPreferences prefs = preferences();
+            if (hasAnyIdentityState(prefs)) {
+                throw new IllegalStateException("An installation identity already exists; refusing to replace it.");
+            }
+            Identity identity = loadOrCreate(getContext(), "");
+            JSObject result = identityResult(identity, prefs);
+            call.resolve(result);
+            if (hasCurrentConsent(prefs)) registrationExecutor.execute(() -> registerWithBackend(identity));
+        } catch (Exception error) {
+            call.reject("Unable to register a new Nexus3D installation. Existing identity protections were preserved.", error);
+        }
+    }
+
+    /** Restore is possible only with a one-time grant prepared by the signed Diagnostics APK. */
+    @PluginMethod
+    public synchronized void restoreExistingIdentity(PluginCall call) {
+        HttpURLConnection connection = null;
+        try {
+            SharedPreferences prefs = preferences();
+            if (hasAnyIdentityState(prefs)) {
+                throw new IllegalStateException("An installation identity already exists; refusing to overwrite it.");
+            }
+            String requestedId = call.getString("deviceId", "").trim().toLowerCase(java.util.Locale.ROOT);
+            if (!isUuid(requestedId)) throw new IllegalArgumentException("Enter the valid existing Device ID.");
+            Bundle recovery = consumeDiagnosticsRecoveryGrant(requestedId);
+            if (recovery == null || !recovery.getBoolean("ok", false)) {
+                throw new IllegalStateException("Diagnostics did not provide a valid local recovery grant.");
+            }
+            String returnedId = recovery.getString("deviceId", "").toLowerCase(java.util.Locale.ROOT);
+            String uniqueCode = recovery.getString("uniqueCode", "");
+            String grant = recovery.getString("recoveryGrant", "");
+            long expiresAt = recovery.getLong("expiresAtEpochMs", 0L);
+            if (!requestedId.equals(returnedId) || !uniqueCode.matches("(?i)^N3D-[0-9A-F]{32}$")
+                    || !grant.matches("(?i)^[0-9a-f]{64}$") || expiresAt <= System.currentTimeMillis()) {
+                throw new IllegalStateException("The Diagnostics recovery proof is invalid, expired, or belongs to another Device ID.");
+            }
+
+            byte[] secret = new byte[32];
+            new SecureRandom().nextBytes(secret);
+            String newCredential = toHex(secret);
+            JSONObject body = new JSONObject();
+            body.put("installationId", requestedId);
+            body.put("recoveryGrant", grant);
+            body.put("newDeviceCode", newCredential);
+
+            URL endpoint = new URL(SUPABASE_URL + "/functions/v1/complete-device-recovery");
+            connection = (HttpURLConnection) endpoint.openConnection();
+            connection.setRequestMethod("POST");
+            connection.setConnectTimeout(12000);
+            connection.setReadTimeout(15000);
+            connection.setRequestProperty("apikey", SUPABASE_KEY);
+            connection.setRequestProperty("Content-Type", "application/json");
+            connection.setDoOutput(true);
+            try (OutputStream output = connection.getOutputStream()) {
+                output.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            int status = connection.getResponseCode();
+            InputStream stream = status >= 200 && status < 300 ? connection.getInputStream() : connection.getErrorStream();
+            StringBuilder responseText = new StringBuilder();
+            if (stream != null) {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) responseText.append(line);
+                }
+            }
+            if (status < 200 || status >= 300) {
+                throw new IllegalStateException("Secure recovery was rejected by the Diagnostics server (HTTP " + status + ").");
+            }
+            JSONObject response = new JSONObject(responseText.toString());
+            if (!response.optBoolean("ok", false)
+                    || !requestedId.equalsIgnoreCase(response.optString("installationId", ""))
+                    || !"active".equalsIgnoreCase(response.optString("status", ""))) {
+                throw new IllegalStateException("The server did not confirm recovery of the selected installation.");
+            }
+
+            persistRestoredIdentity(prefs, requestedId, newCredential, uniqueCode);
+            Identity restored = new Identity(requestedId, newCredential, uniqueCode);
+            JSObject result = identityResult(restored, prefs);
+            call.resolve(result);
+            if (hasCurrentConsent(prefs)) {
+                registrationExecutor.execute(() -> {
+                    if (appForeground) onAppForegroundChanged(getContext().getApplicationContext(), true);
+                    flushCloudOutbox(getContext().getApplicationContext(), newCredential);
+                });
+            }
+        } catch (Exception error) {
+            android.util.Log.w("NexusDeviceIdentity", "Existing installation recovery failed closed.", error);
+            call.reject("Unable to restore this installation. No replacement identity was registered.", error);
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private JSObject identityResult(Identity identity, SharedPreferences prefs) {
+        JSObject result = new JSObject();
+        result.put("deviceId", identity.installationId);
+        result.put("uniqueCode", identity.uniqueCode);
+        result.put("registered", prefs.getBoolean(REGISTERED, false));
+        result.put("cloudConsent", hasCurrentConsent(prefs));
+        return result;
+    }
+
+    private boolean hasAnyIdentityState(SharedPreferences prefs) {
+        return prefs.contains(ID) || prefs.contains(SECRET_IV) || prefs.contains(SECRET_CIPHER)
+                || prefs.contains(UNIQUE_CODE_IV) || prefs.contains(UNIQUE_CODE_CIPHER);
+    }
+
+    private Bundle consumeDiagnosticsRecoveryGrant(String deviceId) {
+        String[] authorities = new String[] {
+                "content://com.nexus3d.diagnostics.bridge",
+                "content://com.nexus3d.diagnostics.debug.bridge"
+        };
+        Bundle extras = new Bundle();
+        extras.putString("deviceId", deviceId);
+        for (String authority : authorities) {
+            try {
+                Bundle result = getContext().getContentResolver().call(
+                        Uri.parse(authority), "consumeRecoveryGrant", null, extras
+                );
+                if (result != null && result.getBoolean("ok", false)) return result;
+            } catch (Exception unavailableOrRejected) {
+                // Continue to the alternate Diagnostics package authority.
+            }
+        }
+        return null;
+    }
+
+    private void persistRestoredIdentity(SharedPreferences prefs, String deviceId,
+            String credential, String uniqueCode) throws Exception {
+        SecretKey key = getOrCreateKey();
+        Cipher credentialCipher = Cipher.getInstance("AES/GCM/NoPadding");
+        credentialCipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] encryptedCredential = credentialCipher.doFinal(credential.getBytes(StandardCharsets.UTF_8));
+        Cipher codeCipher = Cipher.getInstance("AES/GCM/NoPadding");
+        codeCipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] encryptedCode = codeCipher.doFinal(uniqueCode.getBytes(StandardCharsets.UTF_8));
+        boolean saved = prefs.edit()
+                .putString(ID, deviceId)
+                .putString(SECRET_IV, Base64.encodeToString(credentialCipher.getIV(), Base64.NO_WRAP))
+                .putString(SECRET_CIPHER, Base64.encodeToString(encryptedCredential, Base64.NO_WRAP))
+                .putString(UNIQUE_CODE_IV, Base64.encodeToString(codeCipher.getIV(), Base64.NO_WRAP))
+                .putString(UNIQUE_CODE_CIPHER, Base64.encodeToString(encryptedCode, Base64.NO_WRAP))
+                .putBoolean(REGISTERED, true)
+                .commit();
+        if (!saved) throw new IllegalStateException("Unable to persist the restored identity securely.");
     }
 
 
