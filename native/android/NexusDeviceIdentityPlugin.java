@@ -84,6 +84,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final ScheduledExecutorService PRESENCE_EXECUTOR = Executors.newSingleThreadScheduledExecutor();
     private static final Object PRESENCE_LOCK = new Object();
     private static ScheduledFuture<?> presenceTask;
+    private static ScheduledFuture<?> bridgeHeartbeatTask;
     private static volatile boolean appForeground = false;
 
     @PluginMethod
@@ -319,6 +320,16 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         synchronized (PRESENCE_LOCK) {
             appForeground = foreground;
             SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            if (foreground) {
+                if (bridgeHeartbeatTask == null || bridgeHeartbeatTask.isCancelled() || bridgeHeartbeatTask.isDone()) {
+                    bridgeHeartbeatTask = PRESENCE_EXECUTOR.scheduleAtFixedRate(
+                        () -> sendBridgeHeartbeat(context), 0, 30, TimeUnit.SECONDS
+                    );
+                }
+            } else if (bridgeHeartbeatTask != null) {
+                bridgeHeartbeatTask.cancel(false);
+                bridgeHeartbeatTask = null;
+            }
             if (!hasCurrentConsent(prefs) || !prefs.getBoolean(REGISTERED, false)) return;
             if (foreground) {
                 if (presenceTask != null && !presenceTask.isCancelled() && !presenceTask.isDone()) return;
@@ -331,6 +342,27 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     presenceTask = null;
                 }
                 PRESENCE_EXECUTOR.execute(() -> sendPresence(context, "offline"));
+            }
+        }
+    }
+
+    /** Authenticated local IPC heartbeat; independent of cloud-consent and cloud presence. */
+    private static void sendBridgeHeartbeat(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String deviceId = prefs.getString(ID, null);
+        if (deviceId == null) return;
+        Bundle extras = new Bundle();
+        extras.putString("deviceId", deviceId);
+        String[] authorities = new String[] {
+            "content://com.nexus3d.diagnostics.bridge",
+            "content://com.nexus3d.diagnostics.debug.bridge"
+        };
+        for (String authority : authorities) {
+            try {
+                Bundle response = context.getContentResolver().call(Uri.parse(authority), "ping", null, extras);
+                if (response != null && response.getBoolean("ok", false)) return;
+            } catch (Exception unavailableOrRejected) {
+                // Try the alternate installed Diagnostics package.
             }
         }
     }
