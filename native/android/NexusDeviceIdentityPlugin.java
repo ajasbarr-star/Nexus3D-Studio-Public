@@ -399,15 +399,31 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 lastError = "PROVIDER_ACCESS_DENIED";
                 android.util.Log.w("NexusDeviceIdentity", "Diagnostics IPC access denied for " + authority, denied);
             } catch (IllegalArgumentException rejected) {
-                lastError = "PROVIDER_REJECTED_REQUEST";
+                String rejectionCode = extractBridgeRejectionCode(rejected);
+                lastError = "PROVIDER_REJECTED_" + rejectionCode;
                 android.util.Log.w("NexusDeviceIdentity",
-                    "Installed Diagnostics provider rejected the heartbeat arguments for " + authority, rejected);
+                    "Installed Diagnostics provider rejected heartbeat: " + rejectionCode + " authority=" + authority);
             } catch (Exception unavailable) {
                 lastError = "IPC_ERROR_" + unavailable.getClass().getSimpleName();
                 android.util.Log.w("NexusDeviceIdentity", "Diagnostics IPC heartbeat failed for " + authority, unavailable);
             }
         }
         prefs.edit().putString("diagnostics_bridge_status", "OFFLINE").putString("diagnostics_bridge_error", lastError).apply();
+    }
+
+    private static String extractBridgeRejectionCode(IllegalArgumentException error) {
+        // Binder may wrap the remote exception; inspect only the message for a fixed code.
+        Throwable current = error;
+        for (int depth = 0; current != null && depth < 5; depth++, current = current.getCause()) {
+            String message = current.getMessage();
+            if (message == null) continue;
+            int marker = message.indexOf("N3D_BRIDGE_REJECTED:");
+            if (marker < 0) continue;
+            String candidate = message.substring(marker + "N3D_BRIDGE_REJECTED:".length())
+                    .split("[\\\\s;)]", 2)[0].trim();
+            if (candidate.matches("[A-Z_]{3,64}")) return candidate;
+        }
+        return "REQUEST_VALIDATION_FAILED";
     }
 
     private static boolean isValidUniqueCode(String value) {
