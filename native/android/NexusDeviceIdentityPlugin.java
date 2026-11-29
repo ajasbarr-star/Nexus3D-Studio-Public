@@ -350,9 +350,14 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static void sendBridgeHeartbeat(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String deviceId = prefs.getString(ID, null);
-        if (deviceId == null) return;
+        String uniqueCode = decryptUniqueCode(context, prefs);
+        if (deviceId == null || uniqueCode == null || !isValidUniqueCode(uniqueCode)) {
+            prefs.edit().putString("diagnostics_bridge_status", "IDENTITY_UNAVAILABLE").apply();
+            return;
+        }
         Bundle extras = new Bundle();
         extras.putString("deviceId", deviceId);
+        extras.putString("uniqueCode", uniqueCode);
         String[] authorities = new String[] {
             "content://com.nexus3d.diagnostics.bridge",
             "content://com.nexus3d.diagnostics.debug.bridge"
@@ -360,11 +365,71 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         for (String authority : authorities) {
             try {
                 Bundle response = context.getContentResolver().call(Uri.parse(authority), "ping", null, extras);
-                if (response != null && response.getBoolean("ok", false)) return;
+                if (response != null && response.getBoolean("ok", false)
+                        && response.getBoolean("authenticated", false)
+                        && deviceId.equalsIgnoreCase(response.getString("deviceId", ""))
+                        && response.getLong("recordId", 0L) > 0L) {
+                    long now = System.currentTimeMillis();
+                    prefs.edit()
+                        .putString("diagnostics_bridge_status", "ACTIVE")
+                        .putLong("diagnostics_record_id", response.getLong("recordId"))
+                        .putLong("diagnostics_bridge_last_ack_at", now)
+                        .commit();
+                    return;
+                }
             } catch (Exception unavailableOrRejected) {
                 // Try the alternate installed Diagnostics package.
             }
         }
+        prefs.edit().putString("diagnostics_bridge_status", "OFFLINE").apply();
+    }
+
+    private static boolean isValidUniqueCode(String value) {
+        return value != null && value.matches("(?i)^N3D-[0-9A-F]{32}$");
+    }
+
+    /** Decrypt the already-created Unique Code without generating or replacing it. */
+    private static String decryptUniqueCode(Context context, SharedPreferences prefs) {
+        try {
+            String iv = prefs.getString(UNIQUE_CODE_IV, null);
+            String encrypted = prefs.getString(UNIQUE_CODE_CIPHER, null);
+            if (iv == null || encrypted == null) return null;
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            SecretKey key = (SecretKey) store.getKey(KEY_ALIAS, null);
+            if (key == null) return null;
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key,
+                new GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)));
+            String value = new String(
+                cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)),
+                StandardCharsets.UTF_8
+            );
+            return isValidUniqueCode(value) ? value : null;
+        } catch (Exception error) {
+            android.util.Log.w("NexusDeviceIdentity", "Unable to decrypt existing local IPC Unique Code.", error);
+            return null;
+        }
+    }
+
+    @PluginMethod
+    public void getDiagnosticsConnectionStatus(PluginCall call) {
+        SharedPreferences prefs = preferences();
+        long lastAckAt = prefs.getLong("diagnostics_bridge_last_ack_at", 0L);
+        long recordId = prefs.getLong("diagnostics_record_id", 0L);
+        boolean active = lastAckAt > 0L && System.currentTimeMillis() - lastAckAt <= 75000L
+            && recordId > 0L;
+        JSObject result = new JSObject();
+        result.put("connectionStatus", active ? "ACTIVE" : (lastAckAt == 0L ? "WAITING" : "OFFLINE"));
+        result.put("readyToSend", active);
+        result.put("recordId", recordId > 0L ? recordId : 0L);
+        result.put("lastAckAt", lastAckAt);
+        try {
+            result.put("pendingReports", new JSONArray(prefs.getString(OUTBOX, "[]")).length());
+        } catch (Exception ignored) {
+            result.put("pendingReports", -1);
+        }
+        call.resolve(result);
     }
 
     private static void sendPresence(Context context, String state) {
@@ -617,18 +682,35 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             }
             if (batch.length() == 0) break;
 
-            Bundle response = callDiagnosticsProvider(batch, authorities);
+            String canonicalDeviceId = prefs.getString(ID, "");
+            String canonicalUniqueCode = getOrCreateUniqueCode(prefs);
+            if (!isValidUniqueCode(canonicalUniqueCode) || !isValidUuid(canonicalDeviceId)) {
+                throw new IllegalStateException("Canonical installation identity is unavailable; IPC reports remain queued.");
+            }
+            Bundle response = callDiagnosticsProvider(batch, authorities, canonicalDeviceId, canonicalUniqueCode);
             // A single invalid event can reject an otherwise valid batch. Isolate the
             // head event before deciding whether the provider itself is unavailable.
             if (response == null && batch.length() > 1) {
                 JSONArray single = new JSONArray().put(queue.getJSONObject(0));
-                response = callDiagnosticsProvider(single, authorities);
+                response = callDiagnosticsProvider(single, authorities, canonicalDeviceId, canonicalUniqueCode);
             }
 
             Set<String> acknowledgedIds = new HashSet<>();
-            if (response != null && response.getBoolean("ok", false)) {
+            if (response != null && response.getBoolean("ok", false)
+                    && response.getBoolean("authenticated", false)
+                    && canonicalDeviceId.equalsIgnoreCase(response.getString("deviceId", ""))
+                    && response.getLong("recordId", 0L) > 0L) {
                 java.util.ArrayList<String> ack = response.getStringArrayList("acknowledgedEventIds");
-                if (ack != null) acknowledgedIds.addAll(ack);
+                if (ack != null) {
+                    Set<String> batchIds = new HashSet<>();
+                    for (int i = 0; i < batch.length(); i++) batchIds.add(batch.getJSONObject(i).optString("eventId"));
+                    for (String eventId : ack) if (batchIds.contains(eventId)) acknowledgedIds.add(eventId);
+                }
+                prefs.edit()
+                    .putLong("diagnostics_record_id", response.getLong("recordId"))
+                    .putString("diagnostics_bridge_status", "ACTIVE")
+                    .putLong("diagnostics_bridge_last_ack_at", System.currentTimeMillis())
+                    .commit();
             }
 
             JSONArray remaining = new JSONArray();
@@ -670,8 +752,10 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         return totalAcknowledged;
     }
 
-    private Bundle callDiagnosticsProvider(JSONArray batch, String[] authorities) {
+    private Bundle callDiagnosticsProvider(JSONArray batch, String[] authorities, String deviceId, String uniqueCode) {
         Bundle extras = new Bundle();
+        extras.putString("deviceId", deviceId);
+        extras.putString("uniqueCode", uniqueCode);
         extras.putString("eventsJson", batch.toString());
         for (String authority : authorities) {
             try {
@@ -828,6 +912,10 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     }
 
     private boolean isUuid(String value) {
+        return value != null && value.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
+    }
+
+    private static boolean isValidUuid(String value) {
         return value != null && value.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
     }
 
