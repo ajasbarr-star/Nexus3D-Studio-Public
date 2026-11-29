@@ -352,7 +352,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         String deviceId = prefs.getString(ID, null);
         String uniqueCode = decryptUniqueCode(context, prefs);
         if (deviceId == null || uniqueCode == null || !isValidUniqueCode(uniqueCode)) {
-            prefs.edit().putString("diagnostics_bridge_status", "IDENTITY_UNAVAILABLE").apply();
+            prefs.edit().putString("diagnostics_bridge_status", "IDENTITY_UNAVAILABLE").putString("diagnostics_bridge_error", "IDENTITY_UNAVAILABLE").apply();
             return;
         }
         Bundle extras = new Bundle();
@@ -362,26 +362,34 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             "content://com.nexus3d.diagnostics.bridge",
             "content://com.nexus3d.diagnostics.debug.bridge"
         };
+        String lastError = "PROVIDER_NOT_FOUND";
         for (String authority : authorities) {
             try {
                 Bundle response = context.getContentResolver().call(Uri.parse(authority), "ping", null, extras);
-                if (response != null && response.getBoolean("ok", false)
-                        && response.getBoolean("authenticated", false)
+                if (response == null) { lastError = "EMPTY_PROVIDER_RESPONSE"; continue; }
+                if (response.getBoolean("ok", false) && response.getBoolean("authenticated", false)
                         && deviceId.equalsIgnoreCase(response.getString("deviceId", ""))
                         && response.getLong("recordId", 0L) > 0L) {
                     long now = System.currentTimeMillis();
-                    prefs.edit()
-                        .putString("diagnostics_bridge_status", "ACTIVE")
+                    prefs.edit().putString("diagnostics_bridge_status", "ACTIVE")
+                        .putString("diagnostics_bridge_error", "")
                         .putLong("diagnostics_record_id", response.getLong("recordId"))
-                        .putLong("diagnostics_bridge_last_ack_at", now)
-                        .commit();
+                        .putLong("diagnostics_bridge_last_ack_at", now).commit();
                     return;
                 }
-            } catch (Exception unavailableOrRejected) {
-                // Try the alternate installed Diagnostics package.
+                lastError = response.getBoolean("authenticated", false) ? "INVALID_IDENTITY_ACK" : "AUTHENTICATION_REJECTED";
+            } catch (SecurityException denied) {
+                lastError = "PROVIDER_ACCESS_DENIED";
+                android.util.Log.w("NexusDeviceIdentity", "Diagnostics IPC access denied for " + authority, denied);
+            } catch (IllegalArgumentException missing) {
+                lastError = "PROVIDER_NOT_FOUND";
+                android.util.Log.w("NexusDeviceIdentity", "Diagnostics IPC provider unavailable for " + authority, missing);
+            } catch (Exception unavailable) {
+                lastError = "IPC_ERROR_" + unavailable.getClass().getSimpleName();
+                android.util.Log.w("NexusDeviceIdentity", "Diagnostics IPC heartbeat failed for " + authority, unavailable);
             }
         }
-        prefs.edit().putString("diagnostics_bridge_status", "OFFLINE").apply();
+        prefs.edit().putString("diagnostics_bridge_status", "OFFLINE").putString("diagnostics_bridge_error", lastError).apply();
     }
 
     private static boolean isValidUniqueCode(String value) {
@@ -424,6 +432,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         result.put("readyToSend", active);
         result.put("recordId", recordId > 0L ? recordId : 0L);
         result.put("lastAckAt", lastAckAt);
+        result.put("lastError", prefs.getString("diagnostics_bridge_error", ""));
         try {
             result.put("pendingReports", new JSONArray(prefs.getString(OUTBOX, "[]")).length());
         } catch (Exception ignored) {
