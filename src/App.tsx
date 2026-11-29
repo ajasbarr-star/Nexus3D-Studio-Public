@@ -8555,7 +8555,7 @@ export default function App() {
             className="diagnostics-connection-indicator"
             title={`Diagnostics ${diagnosticsConnection.connectionStatus} · Record ID: ${diagnosticsConnection.recordId || 'NOT RECEIVED YET'} · Pending: ${diagnosticsConnection.pendingReports} · IPC: ${diagnosticsConnection.lastError || 'NO ERROR'}`}
             style={{ color: diagnosticsConnection.readyToSend ? '#5eead4' : '#fbbf24', fontSize: '9px', fontWeight: 700, whiteSpace: 'nowrap' }}
-          >{diagnosticsConnection.readyToSend ? 'DIAG: READY' : 'DIAG: WAIT'}</span>
+          >{diagnosticsConnection.readyToSend ? 'DIAG: READY' : `DIAG: WAIT · ${diagnosticsConnection.lastError || 'CHECKING'}`}</span>
           <span className="live-dot" /><span className="ready-label">LOCAL SCENE</span>
           <button className="icon-btn fullscreen-btn" onClick={enterFullscreen} title={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}><Maximize size={16} /></button>
         </div>
