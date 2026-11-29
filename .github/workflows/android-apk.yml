@@ -61,7 +61,7 @@ jobs:
       - name: Build bundled Nexus3D editor
         run: |
           BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 477))
-          VITE_BUILD_NUMBER="$BUILD_NUMBER" npm run build
+          VITE_BUILD_NUMBER="$BUILD_NUMBER" VITE_GITHUB_ACTION_RUN_NUMBER="$GITHUB_RUN_NUMBER" npm run build
 
       - name: Generate native Android project
         run: npx cap add android
@@ -181,7 +181,8 @@ jobs:
           cat > "dist/nexus3d-test/${INFO_FILE}" <<EOF
           Name: Nexus3D_Test_build${NEXUS3D_BUILD_NUMBER}_v1.0.${NEXUS3D_VERSION_PATCH}.zip
           Repository: ${GITHUB_REPOSITORY}
-          Run: ${GITHUB_RUN_NUMBER}
+          APK Build No.: ${NEXUS3D_BUILD_NUMBER}
+          GitHub Action Run No.: ${GITHUB_RUN_NUMBER}
           Run ID: ${GITHUB_RUN_ID}
           Commit: ${GITHUB_SHA}
           Status: ${{ job.status }}
