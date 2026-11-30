@@ -1023,7 +1023,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         return event;
     }
 
-    private boolean isUuid(String value) {
+    private static boolean isUuid(String value) {
         return value != null && value.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
     }
 
