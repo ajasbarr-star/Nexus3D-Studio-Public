@@ -509,34 +509,34 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity)
                     .setTitle("Owner Admin Enrollment Required")
                     .setView(content)
-                    .setPositiveButton("Verify & Register", (d, which) -> {
-                        String challenge = challengeInput.getText().toString().trim();
-                        if (!challenge.matches("(?i)^[0-9a-f]{48}$")) {
-                            android.widget.Toast.makeText(activity,
-                                    "Enter the valid 48-character enrollment challenge.",
-                                    android.widget.Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        try {
-                            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
-                            byte[] encrypted = cipher.doFinal(challenge.getBytes(StandardCharsets.UTF_8));
-                            boolean saved = prefs.edit()
-                                    .putString(ENROLLMENT_CHALLENGE_IV, Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
-                                    .putString(ENROLLMENT_CHALLENGE_CIPHER, Base64.encodeToString(encrypted, Base64.NO_WRAP))
-                                    .commit();
-                            if (!saved) throw new IllegalStateException("Unable to securely save the enrollment challenge.");
-                            registrationExecutor.execute(() -> registerWithBackend(identity));
-                        } catch (Exception error) {
-                            android.widget.Toast.makeText(activity,
-                                    "Enrollment challenge could not be saved securely. Cloud registration remains pending.",
-                                    android.widget.Toast.LENGTH_LONG).show();
-                            android.util.Log.w("NexusDeviceIdentity", "Enrollment challenge persistence failed.", error);
-                        }
-                    })
+                    .setPositiveButton("Verify & Register", null)
                     .setNegativeButton("Not now", (d, which) -> { })
                     .create();
             dialog.setOnDismissListener(d -> ENROLLMENT_PROMPT_VISIBLE.set(false));
+            dialog.setOnShowListener(ignored -> dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                String challenge = challengeInput.getText().toString().trim();
+                if (!challenge.matches("(?i)^[0-9a-f]{48}$")) {
+                    challengeInput.setError("Enter the valid 48-character challenge.");
+                    return;
+                }
+                try {
+                    Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
+                    byte[] encrypted = cipher.doFinal(challenge.getBytes(StandardCharsets.UTF_8));
+                    boolean saved = prefs.edit()
+                            .putString(ENROLLMENT_CHALLENGE_IV, Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                            .putString(ENROLLMENT_CHALLENGE_CIPHER, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                            .commit();
+                    if (!saved) throw new IllegalStateException("Unable to securely save the enrollment challenge.");
+                    dialog.dismiss();
+                    registrationExecutor.execute(() -> registerWithBackend(identity));
+                } catch (Exception error) {
+                    android.widget.Toast.makeText(activity,
+                            "Enrollment challenge could not be saved securely. Cloud registration remains pending.",
+                            android.widget.Toast.LENGTH_LONG).show();
+                    android.util.Log.w("NexusDeviceIdentity", "Enrollment challenge persistence failed.", error);
+                }
+            }));
             dialog.show();
         });
     }
