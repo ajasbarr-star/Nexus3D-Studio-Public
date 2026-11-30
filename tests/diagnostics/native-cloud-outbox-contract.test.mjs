@@ -39,6 +39,10 @@ test('success is reported only after the durable commit succeeds', () => {
     'accepted count must be returned only after durable commit');
   assert.match(enqueue, /boolean cloudQueuePersisted = cloudConsent;/,
     'cloud persistence status must reflect whether cloud consent is active');
+  assert.match(enqueue, /result\.put\("cloudQueueFull", false\)/,
+    'a successful enqueue response guarantees that the cloud queues were not full');
+  assert.doesNotMatch(enqueue, /cloudQueueFull\s*\)/,
+    'the response must not reference the removed mutable saturation flag');
 });
 
 test('cloud capacity checks enforce both event-count and byte quotas', () => {
