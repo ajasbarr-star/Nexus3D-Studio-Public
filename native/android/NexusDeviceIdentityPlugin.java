@@ -66,6 +66,13 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final String UNIQUE_CODE_CIPHER = "unique_code_cipher";
     private static final String RECOVERY_ACK_IV = "recovery_ack_iv";
     private static final String RECOVERY_ACK_CIPHER = "recovery_ack_cipher";
+    private static final String PENDING_RECOVERY_ID = "pending_recovery_id";
+    private static final String PENDING_RECOVERY_CREDENTIAL_IV = "pending_recovery_credential_iv";
+    private static final String PENDING_RECOVERY_CREDENTIAL_CIPHER = "pending_recovery_credential_cipher";
+    private static final String PENDING_RECOVERY_CODE_IV = "pending_recovery_code_iv";
+    private static final String PENDING_RECOVERY_CODE_CIPHER = "pending_recovery_code_cipher";
+    private static final String PENDING_RECOVERY_GRANT_IV = "pending_recovery_grant_iv";
+    private static final String PENDING_RECOVERY_GRANT_CIPHER = "pending_recovery_grant_cipher";
     private static final String OUTBOX = "rds_ipc_outbox_v1";
     private static final String CLOUD_OUTBOX = "rds_cloud_outbox_v1";
     private static final String CLOUD_OVERFLOW_OUTBOX = "rds_cloud_overflow_outbox_v1";
@@ -175,22 +182,36 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             }
             String requestedId = call.getString("deviceId", "").trim().toLowerCase(java.util.Locale.ROOT);
             if (!isUuid(requestedId)) throw new IllegalArgumentException("Enter the valid existing Device ID.");
-            Bundle recovery = getDiagnosticsRecoveryGrant(requestedId);
-            if (recovery == null || !recovery.getBoolean("ok", false)) {
-                throw new IllegalStateException("Diagnostics did not provide a valid local recovery grant.");
-            }
-            String returnedId = recovery.getString("deviceId", "").toLowerCase(java.util.Locale.ROOT);
-            String uniqueCode = recovery.getString("uniqueCode", "");
-            String grant = recovery.getString("recoveryGrant", "");
-            long expiresAt = recovery.getLong("expiresAtEpochMs", 0L);
-            if (!requestedId.equals(returnedId) || !uniqueCode.matches("(?i)^N3D-[0-9A-F]{32}$")
-                    || !grant.matches("(?i)^[0-9a-f]{64}$") || expiresAt <= System.currentTimeMillis()) {
-                throw new IllegalStateException("The Diagnostics recovery proof is invalid, expired, or belongs to another Device ID.");
-            }
+            Bundle pending = loadPendingRecoveryAttempt(prefs, requestedId);
+            final String uniqueCode;
+            final String grant;
+            final String newCredential;
+            if (pending != null) {
+                uniqueCode = pending.getString("uniqueCode", "");
+                grant = pending.getString("recoveryGrant", "");
+                newCredential = pending.getString("newCredential", "");
+            } else {
+                Bundle recovery = getDiagnosticsRecoveryGrant(requestedId);
+                if (recovery == null || !recovery.getBoolean("ok", false)) {
+                    throw new IllegalStateException("Diagnostics did not provide a valid local recovery grant.");
+                }
+                String returnedId = recovery.getString("deviceId", "").toLowerCase(java.util.Locale.ROOT);
+                String recoveredCode = recovery.getString("uniqueCode", "");
+                String recoveredGrant = recovery.getString("recoveryGrant", "");
+                long expiresAt = recovery.getLong("expiresAtEpochMs", 0L);
+                if (!requestedId.equals(returnedId) || !recoveredCode.matches("(?i)^N3D-[0-9A-F]{32}$")
+                        || !recoveredGrant.matches("(?i)^[0-9a-f]{64}$") || expiresAt <= System.currentTimeMillis()) {
+                    throw new IllegalStateException("The Diagnostics recovery proof is invalid, expired, or belongs to another Device ID.");
+                }
 
-            byte[] secret = new byte[32];
-            new SecureRandom().nextBytes(secret);
-            String newCredential = toHex(secret);
+                byte[] secret = new byte[32];
+                new SecureRandom().nextBytes(secret);
+                String generatedCredential = toHex(secret);
+                persistPendingRecoveryAttempt(prefs, requestedId, generatedCredential, recoveredCode, recoveredGrant);
+                uniqueCode = recoveredCode;
+                grant = recoveredGrant;
+                newCredential = generatedCredential;
+            }
             JSONObject body = new JSONObject();
             body.put("installationId", requestedId);
             body.put("recoveryGrant", grant);
@@ -217,6 +238,10 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 }
             }
             if (status < 200 || status >= 300) {
+                if (status == 410) {
+                    clearPendingRecoveryAttempt(prefs);
+                    throw new IllegalStateException("The recovery grant expired. Prepare a new grant in Diagnostics and retry.");
+                }
                 throw new IllegalStateException("Secure recovery was rejected by the Diagnostics server (HTTP " + status + ").");
             }
             JSONObject response = new JSONObject(responseText.toString());
@@ -313,6 +338,76 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         return false;
     }
 
+    private void persistPendingRecoveryAttempt(SharedPreferences prefs, String deviceId,
+            String credential, String uniqueCode, String grant) throws Exception {
+        SecretKey key = getOrCreateKey();
+        Cipher credentialCipher = Cipher.getInstance("AES/GCM/NoPadding");
+        credentialCipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] encryptedCredential = credentialCipher.doFinal(credential.getBytes(StandardCharsets.UTF_8));
+        Cipher codeCipher = Cipher.getInstance("AES/GCM/NoPadding");
+        codeCipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] encryptedCode = codeCipher.doFinal(uniqueCode.getBytes(StandardCharsets.UTF_8));
+        Cipher grantCipher = Cipher.getInstance("AES/GCM/NoPadding");
+        grantCipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] encryptedGrant = grantCipher.doFinal(grant.getBytes(StandardCharsets.UTF_8));
+        boolean saved = prefs.edit()
+                .putString(PENDING_RECOVERY_ID, deviceId)
+                .putString(PENDING_RECOVERY_CREDENTIAL_IV, Base64.encodeToString(credentialCipher.getIV(), Base64.NO_WRAP))
+                .putString(PENDING_RECOVERY_CREDENTIAL_CIPHER, Base64.encodeToString(encryptedCredential, Base64.NO_WRAP))
+                .putString(PENDING_RECOVERY_CODE_IV, Base64.encodeToString(codeCipher.getIV(), Base64.NO_WRAP))
+                .putString(PENDING_RECOVERY_CODE_CIPHER, Base64.encodeToString(encryptedCode, Base64.NO_WRAP))
+                .putString(PENDING_RECOVERY_GRANT_IV, Base64.encodeToString(grantCipher.getIV(), Base64.NO_WRAP))
+                .putString(PENDING_RECOVERY_GRANT_CIPHER, Base64.encodeToString(encryptedGrant, Base64.NO_WRAP))
+                .commit();
+        if (!saved) throw new IllegalStateException("Unable to securely journal the pending recovery attempt.");
+    }
+
+    private Bundle loadPendingRecoveryAttempt(SharedPreferences prefs, String requestedId) throws Exception {
+        String deviceId = prefs.getString(PENDING_RECOVERY_ID, null);
+        String credentialIv = prefs.getString(PENDING_RECOVERY_CREDENTIAL_IV, null);
+        String credentialCipher = prefs.getString(PENDING_RECOVERY_CREDENTIAL_CIPHER, null);
+        String codeIv = prefs.getString(PENDING_RECOVERY_CODE_IV, null);
+        String codeCipher = prefs.getString(PENDING_RECOVERY_CODE_CIPHER, null);
+        String grantIv = prefs.getString(PENDING_RECOVERY_GRANT_IV, null);
+        String grantCipher = prefs.getString(PENDING_RECOVERY_GRANT_CIPHER, null);
+        boolean any = deviceId != null || credentialIv != null || credentialCipher != null
+                || codeIv != null || codeCipher != null || grantIv != null || grantCipher != null;
+        if (!any) return null;
+        if (deviceId == null || credentialIv == null || credentialCipher == null
+                || codeIv == null || codeCipher == null || grantIv == null || grantCipher == null) {
+            throw new IllegalStateException("Pending recovery journal is incomplete; refusing to generate a replacement credential.");
+        }
+        if (!deviceId.equalsIgnoreCase(requestedId)) {
+            throw new IllegalStateException("A pending recovery attempt belongs to a different Device ID.");
+        }
+        String credential = decryptStoredValue(credentialIv, credentialCipher);
+        String uniqueCode = decryptStoredValue(codeIv, codeCipher);
+        String grant = decryptStoredValue(grantIv, grantCipher);
+        if (!credential.matches("(?i)^[0-9a-f]{64}$")
+                || !uniqueCode.matches("(?i)^N3D-[0-9A-F]{32}$")
+                || !grant.matches("(?i)^[0-9a-f]{64}$")) {
+            throw new IllegalStateException("Pending recovery journal failed integrity validation.");
+        }
+        Bundle result = new Bundle();
+        result.putString("newCredential", credential);
+        result.putString("uniqueCode", uniqueCode);
+        result.putString("recoveryGrant", grant);
+        return result;
+    }
+
+    private void clearPendingRecoveryAttempt(SharedPreferences prefs) {
+        boolean cleared = prefs.edit()
+                .remove(PENDING_RECOVERY_ID)
+                .remove(PENDING_RECOVERY_CREDENTIAL_IV)
+                .remove(PENDING_RECOVERY_CREDENTIAL_CIPHER)
+                .remove(PENDING_RECOVERY_CODE_IV)
+                .remove(PENDING_RECOVERY_CODE_CIPHER)
+                .remove(PENDING_RECOVERY_GRANT_IV)
+                .remove(PENDING_RECOVERY_GRANT_CIPHER)
+                .commit();
+        if (!cleared) android.util.Log.w("NexusDeviceIdentity", "Unable to clear expired pending recovery journal; it will remain fail-closed.");
+    }
+
     private boolean retryPendingRecoveryGrantAcknowledgement(SharedPreferences prefs, String deviceId) {
         try {
             String iv = prefs.getString(RECOVERY_ACK_IV, null);
@@ -349,6 +444,13 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 .putString(UNIQUE_CODE_CIPHER, Base64.encodeToString(encryptedCode, Base64.NO_WRAP))
                 .putString(RECOVERY_ACK_IV, Base64.encodeToString(grantCipher.getIV(), Base64.NO_WRAP))
                 .putString(RECOVERY_ACK_CIPHER, Base64.encodeToString(encryptedGrant, Base64.NO_WRAP))
+                .remove(PENDING_RECOVERY_ID)
+                .remove(PENDING_RECOVERY_CREDENTIAL_IV)
+                .remove(PENDING_RECOVERY_CREDENTIAL_CIPHER)
+                .remove(PENDING_RECOVERY_CODE_IV)
+                .remove(PENDING_RECOVERY_CODE_CIPHER)
+                .remove(PENDING_RECOVERY_GRANT_IV)
+                .remove(PENDING_RECOVERY_GRANT_CIPHER)
                 .putBoolean(REGISTERED, true)
                 .commit();
         if (!saved) throw new IllegalStateException("Unable to persist the restored identity securely.");
