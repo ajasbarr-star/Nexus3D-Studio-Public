@@ -77,7 +77,7 @@ test('IPC and cloud acknowledgments update only their own delivery flag', () => 
 test('failed IPC delivery increments retry count without deleting the event', () => {
   assert.match(ipcFlush, /store\.incrementIpcRetry\(headId\)/);
   assert.match(ipcFlush, /store\.acknowledge\(RdsEventStore\.CHANNEL_IPC, acknowledgedIds\)/);
-  assert.match(store, /ORDER BY|ipc_retry_count ASC, created_at ASC, rowid ASC/);
+  assert.match(store, /ipc_retry_count ASC, created_at ASC, rowid ASC/);
   assert.match(store, /ipc_retry_count=ipc_retry_count\+1/);
 });
 
@@ -88,11 +88,12 @@ test('cloud uploads require consent and only cloud acknowledgments clear cloud-p
   assert.match(enqueue, /store\.enqueue\(prepared, cloudConsent\)/);
 });
 
-test('successful enqueue response follows SQLite transaction completion', () => {
-  const transactionEnd = store.indexOf('db.endTransaction()', store.indexOf('synchronized int enqueue('));
-  const callResolve = enqueue.indexOf('call.resolve(result)');
-  assert.ok(transactionEnd >= 0 && callResolve > 0,
-    'the native bridge response must occur after the durable store operation returns');
+test('successful enqueue response is returned only after SQLite enqueue returns', () => {
+  const storedAt = enqueue.indexOf('store.enqueue(prepared, cloudConsent)');
+  const acceptedAt = enqueue.indexOf('result.put("accepted", accepted)');
+  const resolveAt = enqueue.indexOf('call.resolve(result)');
+  assert.ok(storedAt >= 0 && acceptedAt > storedAt && resolveAt > acceptedAt,
+    'the native bridge must report acceptance only after the SQLite store operation returns');
   assert.match(enqueue, /result\.put\("durableStore", "sqlite"\)/);
   assert.match(enqueue, /result\.put\("cloudQueueFull", false\)/);
 });
@@ -104,4 +105,12 @@ test('RDS flush reports SQLite pending counts instead of legacy preference queue
   assert.match(method, /store\.pendingCount\(RdsEventStore\.CHANNEL_IPC\)/);
   assert.match(method, /store\.pendingCount\(RdsEventStore\.CHANNEL_CLOUD\)/);
   assert.match(method, /durableStore", "sqlite"/);
+});
+
+test('editor startup schedules local outbox migration and retry', () => {
+  const start = source.indexOf('public void getOrCreateIdentity(PluginCall call)');
+  const end = source.indexOf('public synchronized void registerNewInstallation', start);
+  const startup = source.slice(start, end);
+  assert.match(startup, /store\.migrateLegacyQueues\(prefs\)/);
+  assert.match(startup, /flushOutbox\(\)/);
 });
