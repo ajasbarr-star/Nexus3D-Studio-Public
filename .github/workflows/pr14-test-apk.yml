@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - fix/rds-cloud-outbox-durability-20261130
-      - fix/pr14-trusted-signing-recovery-20261130
   workflow_dispatch:
 
 concurrency:
@@ -107,7 +106,7 @@ jobs:
               }
           }
           GRADLE
-          printf '\\napply from: rootProject.file("nexus3d-test-signing.gradle")\\n' >> android/app/build.gradle
+          printf '\napply from: rootProject.file("nexus3d-test-signing.gradle")\n' >> android/app/build.gradle
 
 
       - name: Verify Test application ID before packaging
