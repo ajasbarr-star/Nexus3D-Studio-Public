@@ -221,12 +221,17 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             Identity restored = new Identity(requestedId, newCredential, uniqueCode);
             JSObject result = identityResult(restored, prefs);
             call.resolve(result);
-            if (hasCurrentConsent(prefs)) {
-                registrationExecutor.execute(() -> {
+            registrationExecutor.execute(() -> {
+                try {
+                    flushOutbox();
+                } catch (Exception queueError) {
+                    android.util.Log.w("NexusDeviceIdentity", "Recovered installation local outbox remains queued for retry.", queueError);
+                }
+                if (hasCurrentConsent(prefs)) {
                     if (appForeground) onAppForegroundChanged(getContext().getApplicationContext(), true);
                     flushCloudOutbox(getContext().getApplicationContext(), newCredential);
-                });
-            }
+                }
+            });
         } catch (Exception error) {
             android.util.Log.w("NexusDeviceIdentity", "Existing installation recovery failed closed.", error);
             call.reject("Unable to restore this installation. No replacement identity was registered.", error);
@@ -409,6 +414,11 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     throw new IllegalStateException("Unable to persist registration state.");
                 }
                 if (appForeground) onAppForegroundChanged(context, true);
+                try {
+                    flushOutbox();
+                } catch (Exception queueError) {
+                    android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics outbox retry deferred after registration.", queueError);
+                }
                 flushCloudOutbox(context, identity.credential);
             } else {
                 android.util.Log.w("NexusDeviceIdentity", "Automatic registration deferred: HTTP " + status);
