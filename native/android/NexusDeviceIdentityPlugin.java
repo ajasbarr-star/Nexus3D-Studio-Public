@@ -514,7 +514,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             if (foreground) {
                 if (bridgeHeartbeatTask == null || bridgeHeartbeatTask.isCancelled() || bridgeHeartbeatTask.isDone()) {
                     bridgeHeartbeatTask = PRESENCE_EXECUTOR.scheduleAtFixedRate(
-                        () -> sendBridgeHeartbeat(context), 0, 30, TimeUnit.SECONDS
+                        () -> { sendBridgeHeartbeat(context); retryLocalOutbox(context); }, 0, 30, TimeUnit.SECONDS
                     );
                 }
             } else if (bridgeHeartbeatTask != null) {
@@ -750,11 +750,16 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             if (response == null && batch.length() > 1) {
                 response = callDiagnosticsProvider(new JSONArray().put(batch.getJSONObject(0)), authorities);
             }
+            Set<String> submittedIds = new HashSet<>();
+            for (int i = 0; i < batch.length(); i++) {
+                submittedIds.add(batch.getJSONObject(i).optString("eventId"));
+            }
             Set<String> acknowledgedIds = new HashSet<>();
             if (response != null && response.getBoolean("ok", false)) {
                 java.util.ArrayList<String> ack = response.getStringArrayList("acknowledgedEventIds");
                 if (ack != null) acknowledgedIds.addAll(ack);
             }
+            acknowledgedIds.retainAll(submittedIds);
             int removed = store.acknowledge(RdsEventStore.CHANNEL_IPC, acknowledgedIds);
             if (removed > 0) {
                 totalAcknowledged += removed;
@@ -770,19 +775,62 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     }
 
     private Bundle callDiagnosticsProvider(JSONArray batch, String[] authorities) {
+        return callDiagnosticsProvider(getContext(), batch, authorities);
+    }
+
+    private static Bundle callDiagnosticsProvider(Context context, JSONArray batch, String[] authorities) {
         Bundle extras = new Bundle();
         extras.putString("eventsJson", batch.toString());
         for (String authority : authorities) {
             try {
-                Bundle response = getContext().getContentResolver().call(
+                Bundle response = context.getContentResolver().call(
                         Uri.parse(authority), "ingestBatch", null, extras
                 );
                 if (response != null && response.getBoolean("ok", false)) return response;
             } catch (Exception unavailableOrRejected) {
-                // Try the alternate installed package, then let the caller retain/reorder the event.
+                // Try the alternate installed package, then retain the durable event if unavailable.
             }
         }
         return null;
+    }
+
+    /** Retry the local Diagnostics channel while the Editor is foregrounded, including after restart. */
+    private static void retryLocalOutbox(Context context) {
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            RdsEventStore store = eventStore(context.getApplicationContext());
+            store.migrateLegacyQueues(prefs);
+            String[] authorities = new String[] {
+                    "content://com.nexus3d.diagnostics.bridge",
+                    "content://com.nexus3d.diagnostics.debug.bridge"
+            };
+            while (store.pendingCount(RdsEventStore.CHANNEL_IPC) > 0) {
+                JSONArray batch = store.readPending(RdsEventStore.CHANNEL_IPC, MAX_BATCH, MAX_PAYLOAD_BYTES);
+                if (batch.length() == 0) return;
+                Bundle response = callDiagnosticsProvider(context, batch, authorities);
+                if (response == null && batch.length() > 1) {
+                    response = callDiagnosticsProvider(context,
+                            new JSONArray().put(batch.getJSONObject(0)), authorities);
+                }
+                Set<String> submitted = new HashSet<>();
+                for (int i = 0; i < batch.length(); i++) {
+                    submitted.add(batch.getJSONObject(i).optString("eventId"));
+                }
+                Set<String> acknowledged = new HashSet<>();
+                if (response != null && response.getBoolean("ok", false)) {
+                    java.util.ArrayList<String> ids = response.getStringArrayList("acknowledgedEventIds");
+                    if (ids != null) acknowledged.addAll(ids);
+                }
+                acknowledged.retainAll(submitted);
+                if (store.acknowledge(RdsEventStore.CHANNEL_IPC, acknowledged) == 0) {
+                    String headId = batch.getJSONObject(0).optString("eventId", "");
+                    if (!headId.isEmpty()) store.incrementIpcRetry(headId);
+                    return;
+                }
+            }
+        } catch (Exception error) {
+            android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics retry deferred; SQLite events remain queued.", error);
+        }
     }
 
     private void scheduleCloudOutboxFlush() {
@@ -853,10 +901,15 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     JSONObject response = new JSONObject(responseText.toString());
                     if (!response.optBoolean("ok", false)) return;
                     JSONArray ack = response.optJSONArray("acknowledgedEventIds");
+                    Set<String> submittedIds = new HashSet<>();
+                    for (int i = 0; i < storedBatch.length(); i++) {
+                        submittedIds.add(storedBatch.getJSONObject(i).optString("eventId"));
+                    }
                     Set<String> acknowledgedIds = new HashSet<>();
                     if (ack != null) for (int i = 0; i < ack.length(); i++) {
                         acknowledgedIds.add(ack.optString(i));
                     }
+                    acknowledgedIds.retainAll(submittedIds);
                     if (acknowledgedIds.isEmpty()) return;
                     if (store.acknowledge(RdsEventStore.CHANNEL_CLOUD, acknowledgedIds) == 0) return;
                     if (connection != null) {
