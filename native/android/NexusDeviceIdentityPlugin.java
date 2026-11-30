@@ -615,8 +615,6 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             Set<String> knownCloud = new HashSet<>();
             for (int i = 0; i < cloudQueue.length(); i++) knownCloud.add(cloudQueue.getJSONObject(i).optString("eventId"));
             for (int i = 0; i < cloudOverflow.length(); i++) knownCloud.add(cloudOverflow.getJSONObject(i).optString("eventId"));
-            boolean cloudQueueFull = false;
-
             for (int i = 0; i < incoming.length(); i++) {
                 JSONObject source = incoming.getJSONObject(i);
                 JSONObject event = toBridgeEvent(source, deviceId, prefs);
@@ -639,7 +637,13 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                         // merely because the active upload queue reached its first limit.
                         cloudOverflow.put(cloudCopy);
                     } else {
-                        cloudQueueFull = true;
+                        // Fail closed: do not acknowledge this batch unless every consented
+                        // event has a durable cloud-queue destination. Nothing is committed,
+                        // so the caller can retain and retry the complete batch.
+                        throw new IllegalStateException(
+                                "Cloud diagnostics outbox is full; batch was not accepted. "
+                                + "Existing pending events were preserved. Retry after sync frees space."
+                        );
                     }
                 }
             }
@@ -651,11 +655,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             if (!outboxUpdate.commit()) {
                 throw new IllegalStateException("Unable to persist local diagnostics outboxes.");
             }
-            // A successful commit above persisted the IPC and both consented cloud queues.
-            boolean cloudQueuePersisted = true;
-            if (cloudQueueFull) {
-                android.util.Log.w("NexusDeviceIdentity", "Cloud outbox is full; pending cloud events were retained and new cloud events were not queued.");
-            }
+            // A successful commit above persisted the IPC queue and, when consented,
+            // every event in both cloud queues. Consent-off events are not cloud queued.
+            boolean cloudQueuePersisted = cloudConsent;
 
             int acknowledged = flushOutbox();
             int pending = new JSONArray(prefs.getString(OUTBOX, "[]")).length();
