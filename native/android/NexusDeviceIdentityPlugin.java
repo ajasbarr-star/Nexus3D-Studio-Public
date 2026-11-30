@@ -514,9 +514,17 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static void sendBridgeHeartbeat(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String deviceId = prefs.getString(ID, null);
-        if (deviceId == null) return;
+        if (!isUuid(deviceId)) return;
+        final String uniqueCode;
+        try {
+            uniqueCode = getOrCreateUniqueCode(prefs);
+        } catch (Exception identityUnavailable) {
+            android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics heartbeat deferred; identity remains unchanged.", identityUnavailable);
+            return;
+        }
         Bundle extras = new Bundle();
         extras.putString("deviceId", deviceId);
+        extras.putString("uniqueCode", uniqueCode);
         String[] authorities = new String[] {
             "content://com.nexus3d.diagnostics.bridge",
             "content://com.nexus3d.diagnostics.debug.bridge"
@@ -524,7 +532,12 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         for (String authority : authorities) {
             try {
                 Bundle response = context.getContentResolver().call(Uri.parse(authority), "ping", null, extras);
-                if (response != null && response.getBoolean("ok", false)) return;
+                if (response != null
+                        && response.getBoolean("ok", false)
+                        && response.getBoolean("authenticated", false)
+                        && deviceId.equals(response.getString("deviceId"))
+                        && "ACTIVE".equals(response.getString("connectionStatus"))
+                        && response.getLong("recordId", 0L) > 0L) return;
             } catch (Exception unavailableOrRejected) {
                 // Try the alternate installed Diagnostics package.
             }
@@ -749,6 +762,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private int flushOutbox() throws Exception {
         SharedPreferences prefs = preferences();
         JSONArray queue = new JSONArray(prefs.getString(OUTBOX, "[]"));
+        String deviceId = prefs.getString(ID, null);
+        if (!isUuid(deviceId)) throw new IllegalStateException("Canonical installation Device ID is unavailable.");
         String uniqueCode = getOrCreateUniqueCode(prefs);
         boolean queueUpdated = false;
         for (int i = 0; i < queue.length(); i++) {
@@ -781,18 +796,29 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             }
             if (batch.length() == 0) break;
 
-            Bundle response = callDiagnosticsProvider(batch, authorities);
+            Bundle response = callDiagnosticsProvider(batch, authorities, deviceId, uniqueCode);
             // A single invalid event can reject an otherwise valid batch. Isolate the
             // head event before deciding whether the provider itself is unavailable.
             if (response == null && batch.length() > 1) {
                 JSONArray single = new JSONArray().put(queue.getJSONObject(0));
-                response = callDiagnosticsProvider(single, authorities);
+                response = callDiagnosticsProvider(single, authorities, deviceId, uniqueCode);
             }
 
             Set<String> acknowledgedIds = new HashSet<>();
-            if (response != null && response.getBoolean("ok", false)) {
+            if (response != null
+                    && response.getBoolean("ok", false)
+                    && response.getBoolean("authenticated", false)
+                    && deviceId.equals(response.getString("deviceId"))) {
                 java.util.ArrayList<String> ack = response.getStringArrayList("acknowledgedEventIds");
-                if (ack != null) acknowledgedIds.addAll(ack);
+                if (ack != null) {
+                    Set<String> batchIds = new HashSet<>();
+                    for (int i = 0; i < batch.length(); i++) {
+                        batchIds.add(batch.getJSONObject(i).optString("eventId"));
+                    }
+                    for (String eventId : ack) {
+                        if (batchIds.contains(eventId)) acknowledgedIds.add(eventId);
+                    }
+                }
             }
 
             JSONArray remaining = new JSONArray();
@@ -834,15 +860,21 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         return totalAcknowledged;
     }
 
-    private Bundle callDiagnosticsProvider(JSONArray batch, String[] authorities) {
+    private Bundle callDiagnosticsProvider(
+            JSONArray batch, String[] authorities, String deviceId, String uniqueCode) {
         Bundle extras = new Bundle();
+        extras.putString("deviceId", deviceId);
+        extras.putString("uniqueCode", uniqueCode);
         extras.putString("eventsJson", batch.toString());
         for (String authority : authorities) {
             try {
                 Bundle response = getContext().getContentResolver().call(
                         Uri.parse(authority), "ingestBatch", null, extras
                 );
-                if (response != null && response.getBoolean("ok", false)) return response;
+                if (response != null
+                        && response.getBoolean("ok", false)
+                        && response.getBoolean("authenticated", false)
+                        && deviceId.equals(response.getString("deviceId"))) return response;
             } catch (Exception unavailableOrRejected) {
                 // Try the alternate installed package, then let the caller retain/reorder the event.
             }
@@ -1024,7 +1056,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         return new Identity(installationId, credential, getOrCreateUniqueCode(prefs));
     }
 
-    private String getOrCreateUniqueCode(SharedPreferences prefs) throws Exception {
+    private static String getOrCreateUniqueCode(SharedPreferences prefs) throws Exception {
         String iv = prefs.getString(UNIQUE_CODE_IV, null);
         String encrypted = prefs.getString(UNIQUE_CODE_CIPHER, null);
         if (iv != null || encrypted != null) {
@@ -1047,7 +1079,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         return value;
     }
 
-    private String decryptStoredValue(String iv, String encrypted) throws Exception {
+    private static String decryptStoredValue(String iv, String encrypted) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)));
         return new String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)), StandardCharsets.UTF_8);
@@ -1062,7 +1094,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    private SecretKey getOrCreateKey() throws Exception {
+    private static SecretKey getOrCreateKey() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         if (store.containsAlias(KEY_ALIAS)) {
