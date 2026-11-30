@@ -461,6 +461,87 @@ public class NexusDeviceIdentityPlugin extends Plugin {
 
 
     /**
+     * New cloud registrations require a one-time Owner Admin challenge. The
+     * challenge is encrypted with the installation Keystore key and never logged.
+     */
+    private void promptForEnrollmentChallenge(Identity identity, SharedPreferences prefs) {
+        if (!hasCurrentConsent(prefs) || prefs.getBoolean(REGISTERED, false)) return;
+        if (!ENROLLMENT_PROMPT_VISIBLE.compareAndSet(false, true)) return;
+        android.app.Activity activity = getActivity();
+        if (activity == null || activity.isFinishing()) {
+            ENROLLMENT_PROMPT_VISIBLE.set(false);
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing()) {
+                ENROLLMENT_PROMPT_VISIBLE.set(false);
+                return;
+            }
+            android.widget.LinearLayout content = new android.widget.LinearLayout(activity);
+            content.setOrientation(android.widget.LinearLayout.VERTICAL);
+            int padding = (int) (18 * activity.getResources().getDisplayMetrics().density);
+            content.setPadding(padding, padding / 2, padding, 0);
+
+            android.widget.TextView instructions = new android.widget.TextView(activity);
+            instructions.setText("This new installation needs a one-time Owner Admin enrollment challenge before cloud registration. The Installation ID has been copied to your clipboard. In Nexus3D Diagnostics, issue a challenge for this exact ID, copy it, return here and paste it below. The challenge expires in 10 minutes.");
+            content.addView(instructions);
+
+            android.widget.TextView installationLabel = new android.widget.TextView(activity);
+            installationLabel.setText("Installation ID: " + identity.installationId);
+            installationLabel.setPadding(0, padding, 0, padding / 2);
+            content.addView(installationLabel);
+
+            android.widget.EditText challengeInput = new android.widget.EditText(activity);
+            challengeInput.setSingleLine(true);
+            challengeInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                    | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            challengeInput.setHint("48-character Owner Admin challenge");
+            challengeInput.setSelectAllOnFocus(true);
+            content.addView(challengeInput);
+
+            android.content.ClipboardManager clipboard = (android.content.ClipboardManager)
+                    activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText(
+                        "Nexus3D Installation ID", identity.installationId));
+            }
+
+            android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity)
+                    .setTitle("Owner Admin Enrollment Required")
+                    .setView(content)
+                    .setPositiveButton("Verify & Register", (d, which) -> {
+                        String challenge = challengeInput.getText().toString().trim();
+                        if (!challenge.matches("(?i)^[0-9a-f]{48}$")) {
+                            android.widget.Toast.makeText(activity,
+                                    "Enter the valid 48-character enrollment challenge.",
+                                    android.widget.Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        try {
+                            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
+                            byte[] encrypted = cipher.doFinal(challenge.getBytes(StandardCharsets.UTF_8));
+                            boolean saved = prefs.edit()
+                                    .putString(ENROLLMENT_CHALLENGE_IV, Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                                    .putString(ENROLLMENT_CHALLENGE_CIPHER, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                                    .commit();
+                            if (!saved) throw new IllegalStateException("Unable to securely save the enrollment challenge.");
+                            registrationExecutor.execute(() -> registerWithBackend(identity));
+                        } catch (Exception error) {
+                            android.widget.Toast.makeText(activity,
+                                    "Enrollment challenge could not be saved securely. Cloud registration remains pending.",
+                                    android.widget.Toast.LENGTH_LONG).show();
+                            android.util.Log.w("NexusDeviceIdentity", "Enrollment challenge persistence failed.", error);
+                        }
+                    })
+                    .setNegativeButton("Not now", (d, which) -> { })
+                    .create();
+            dialog.setOnDismissListener(d -> ENROLLMENT_PROMPT_VISIBLE.set(false));
+            dialog.show();
+        });
+    }
+
+    /**
      * Cloud enrollment is strictly opt-in. The installation UUID and credential
      * remain native-only; no request is sent until the user taps Allow.
      */
