@@ -466,6 +466,15 @@ public class NexusDeviceIdentityPlugin extends Plugin {
      */
     private void promptForEnrollmentChallenge(Identity identity, SharedPreferences prefs) {
         if (!hasCurrentConsent(prefs) || prefs.getBoolean(REGISTERED, false)) return;
+        String savedIv = prefs.getString(ENROLLMENT_CHALLENGE_IV, null);
+        String savedCipher = prefs.getString(ENROLLMENT_CHALLENGE_CIPHER, null);
+        if (savedIv != null && savedCipher != null) {
+            registrationExecutor.execute(() -> registerWithBackend(identity));
+            return;
+        }
+        if ((savedIv == null) != (savedCipher == null)) {
+            prefs.edit().remove(ENROLLMENT_CHALLENGE_IV).remove(ENROLLMENT_CHALLENGE_CIPHER).commit();
+        }
         if (!ENROLLMENT_PROMPT_VISIBLE.compareAndSet(false, true)) return;
         android.app.Activity activity = getActivity();
         if (activity == null || activity.isFinishing()) {
@@ -685,7 +694,16 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 }
                 flushCloudOutbox(context, identity.credential);
             } else {
-                android.util.Log.w("NexusDeviceIdentity", "Automatic registration deferred: HTTP " + status);
+                if (status == 403 && responseText.toString().contains("owner_admin_enrollment_challenge_required_or_invalid")) {
+                    preferences().edit()
+                            .remove(ENROLLMENT_CHALLENGE_IV)
+                            .remove(ENROLLMENT_CHALLENGE_CIPHER)
+                            .commit();
+                    android.util.Log.w("NexusDeviceIdentity", "Owner Admin enrollment challenge expired or was invalid; requesting a fresh challenge.");
+                    promptForEnrollmentChallenge(identity, preferences());
+                } else {
+                    android.util.Log.w("NexusDeviceIdentity", "Automatic registration deferred: HTTP " + status);
+                }
             }
         } catch (Exception error) {
             android.util.Log.w("NexusDeviceIdentity", "Automatic registration deferred; canonical identity retained.", error);
