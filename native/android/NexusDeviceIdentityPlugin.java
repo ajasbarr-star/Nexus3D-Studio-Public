@@ -66,6 +66,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final String UNIQUE_CODE_CIPHER = "unique_code_cipher";
     private static final String RECOVERY_ACK_IV = "recovery_ack_iv";
     private static final String RECOVERY_ACK_CIPHER = "recovery_ack_cipher";
+    private static final String ENROLLMENT_CHALLENGE_IV = "enrollment_challenge_iv";
+    private static final String ENROLLMENT_CHALLENGE_CIPHER = "enrollment_challenge_cipher";
     private static final String PENDING_RECOVERY_ID = "pending_recovery_id";
     private static final String PENDING_RECOVERY_CREDENTIAL_IV = "pending_recovery_credential_iv";
     private static final String PENDING_RECOVERY_CREDENTIAL_CIPHER = "pending_recovery_credential_cipher";
@@ -104,6 +106,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static ScheduledFuture<?> presenceTask;
     private static ScheduledFuture<?> bridgeHeartbeatTask;
     private static volatile boolean appForeground = false;
+    private static final java.util.concurrent.atomic.AtomicBoolean ENROLLMENT_PROMPT_VISIBLE = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     @PluginMethod
     public void getOrCreateIdentity(PluginCall call) {
@@ -139,7 +142,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics outbox recovery deferred; SQLite events remain queued.", queueError);
                 }
                 if (consent && !prefs.getBoolean(REGISTERED, false)) {
-                    registerWithBackend(identity);
+                    promptForEnrollmentChallenge(identity, prefs);
                 } else if (consent) {
                     flushCloudOutbox(getContext().getApplicationContext(), identity.credential);
                 }
@@ -161,7 +164,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             Identity identity = loadOrCreate(getContext(), "");
             JSObject result = identityResult(identity, prefs);
             call.resolve(result);
-            if (hasCurrentConsent(prefs)) registrationExecutor.execute(() -> registerWithBackend(identity));
+            if (hasCurrentConsent(prefs)) promptForEnrollmentChallenge(identity, prefs);
         } catch (Exception error) {
             call.reject("Unable to register a new Nexus3D installation. Existing identity protections were preserved.", error);
         }
@@ -478,7 +481,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 try {
                     Identity identity = loadOrCreate(getContext(), "");
                     if (!prefs.getBoolean(REGISTERED, false)) {
-                        registrationExecutor.execute(() -> registerWithBackend(identity));
+                        promptForEnrollmentChallenge(identity, prefs);
                     } else {
                         scheduleCloudOutboxFlush();
                         if (appForeground) onAppForegroundChanged(getContext().getApplicationContext(), true);
@@ -537,6 +540,18 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             JSONObject body = new JSONObject();
             body.put("installationId", identity.installationId);
             body.put("deviceCode", identity.credential);
+            String challengeIv = preferences().getString(ENROLLMENT_CHALLENGE_IV, null);
+            String challengeCipher = preferences().getString(ENROLLMENT_CHALLENGE_CIPHER, null);
+            if ((challengeIv == null) != (challengeCipher == null)) {
+                throw new IllegalStateException("Partial encrypted enrollment challenge state detected.");
+            }
+            if (challengeIv != null) {
+                String enrollmentChallenge = decryptStoredValue(challengeIv, challengeCipher);
+                if (enrollmentChallenge == null || !enrollmentChallenge.matches("(?i)^[0-9a-f]{48}$")) {
+                    throw new IllegalStateException("Stored Owner Admin enrollment challenge failed integrity validation.");
+                }
+                body.put("enrollmentChallenge", enrollmentChallenge);
+            }
             body.put("appVersion", packageInfo.versionName == null ? "unknown" : packageInfo.versionName);
             body.put("buildNumber", versionCode);
             body.put("versionCode", versionCode);
@@ -571,7 +586,11 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                         || !"active".equalsIgnoreCase(response.optString("status", ""))) {
                     throw new IllegalStateException("Registration response did not confirm the canonical ACTIVE installation.");
                 }
-                if (!preferences().edit().putBoolean(REGISTERED, true).commit()) {
+                if (!preferences().edit()
+                        .putBoolean(REGISTERED, true)
+                        .remove(ENROLLMENT_CHALLENGE_IV)
+                        .remove(ENROLLMENT_CHALLENGE_CIPHER)
+                        .commit()) {
                     throw new IllegalStateException("Unable to persist registration state.");
                 }
                 if (appForeground) onAppForegroundChanged(context, true);
