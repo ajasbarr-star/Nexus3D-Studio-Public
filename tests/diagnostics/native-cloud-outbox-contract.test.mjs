@@ -46,6 +46,7 @@ test('legacy SharedPreferences queues migrate before their keys are removed', ()
   assert.ok(migration.indexOf('putBoolean(SQLITE_MIGRATED, true)') <
     migration.indexOf('remove(OUTBOX)'),
     'legacy preferences may be cleared only after the SQLite migration marker');
+  assert.match(store, /Legacy RDS outbox contains an event without a stable ID; original queue was retained/);
 });
 
 test('new batches are accepted only after quota checks and one SQLite transaction', () => {
@@ -105,6 +106,8 @@ test('acknowledgments are restricted to event IDs in the submitted batch', () =>
   const retryEnd = source.indexOf('private void scheduleCloudOutboxFlush()', retryStart);
   const retry = source.slice(retryStart, retryEnd);
   assert.match(retry, /acknowledged\.retainAll\(submitted\)/);
+  assert.match(retry, /!prefs\.getBoolean\(LOCAL_OUTBOX_READY, false\)/,
+    'periodic retries must wait until startup migration and identity metadata are ready');
 });
 
 test('local SQLite delivery retries from the foreground heartbeat and after app startup', () => {
