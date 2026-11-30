@@ -40,3 +40,9 @@ test("Diagnostics IPC request envelope carries Device ID and Unique Code", () =>
   assert.match(providerCall, /extras\.putString\("uniqueCode",\s*uniqueCode\)/);
   assert.match(providerCall, /"ingestBatch"/);
 });
+
+test("identity helpers used by the scheduled heartbeat are static-safe", () => {
+  assert.match(nativeSource, /private static boolean isUuid\\(String value\\)/);
+  assert.match(nativeSource, /private static String getOrCreateUniqueCode\\(SharedPreferences prefs\\)/);
+  assert.match(nativeSource, /private static SecretKey getOrCreateKey\\(\\)/);
+});
