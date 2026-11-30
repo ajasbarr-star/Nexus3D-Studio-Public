@@ -670,7 +670,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             result.put("pending", pending);
             result.put("cloudPending", cloudPending);
             result.put("cloudConsent", cloudConsent);
-            result.put("cloudQueueFull", cloudQueueFull);
+            result.put("cloudQueueFull", false);
             result.put("cloudQueuePersisted", cloudQueuePersisted);
             call.resolve(result);
         } catch (Exception error) {
