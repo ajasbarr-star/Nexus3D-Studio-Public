@@ -46,7 +46,7 @@ test('legacy SharedPreferences queues migrate before their keys are removed', ()
   assert.ok(migration.indexOf('putBoolean(SQLITE_MIGRATED, true)') <
     migration.indexOf('remove(OUTBOX)'),
     'legacy preferences may be cleared only after the SQLite migration marker');
-  assert.match(store, /Legacy RDS outbox contains an event without a stable ID; original queue was retained/);
+  assert.match(store, /Legacy RDS outbox contains an invalid event ID; original queue was retained/);
 });
 
 test('new batches are accepted only after quota checks and one SQLite transaction', () => {
