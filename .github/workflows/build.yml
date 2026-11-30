@@ -2,13 +2,21 @@ name: Nexus3D Build Test
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - feature/device-identity-recovery-20261130
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - feature/device-identity-recovery-20261130
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout source
