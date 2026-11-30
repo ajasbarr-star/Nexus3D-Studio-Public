@@ -713,7 +713,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         SharedPreferences prefs = preferences();
         RdsEventStore store = eventStore(getContext().getApplicationContext());
         store.migrateLegacyQueues(prefs);
-        getOrCreateUniqueCode(prefs);
+        String uniqueCode = getOrCreateUniqueCode(prefs);
+        store.ensureUniqueCode(uniqueCode);
         int totalAcknowledged = 0;
         int consecutiveUnacknowledged = 0;
         String[] authorities = new String[] {
@@ -776,13 +777,6 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 CLOUD_FLUSH_SCHEDULED.set(false);
             }
         });
-    }
-
-    private static boolean canAppendCloudEvent(JSONArray queue, JSONObject event) throws Exception {
-        if (queue.length() >= MAX_QUEUE) return false;
-        JSONArray trial = new JSONArray(queue.toString());
-        trial.put(event);
-        return trial.toString().getBytes(StandardCharsets.UTF_8).length <= MAX_CLOUD_OUTBOX_BYTES;
     }
 
     /** Cloud delivery uses its own SQLite ACK flag; local Diagnostics ACKs cannot delete cloud-pending events. */
@@ -1132,6 +1126,32 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 db.endTransaction();
             }
             return inserted;
+        }
+
+        synchronized void ensureUniqueCode(String uniqueCode) throws Exception {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                Cursor cursor = db.query(TABLE, new String[] {"event_id", "payload"},
+                        null, null, null, null, null);
+                try {
+                    while (cursor.moveToNext()) {
+                        String eventId = cursor.getString(0);
+                        JSONObject event = new JSONObject(cursor.getString(1));
+                        if (event.optString("uniqueCode", "").isBlank()) {
+                            event.put("uniqueCode", uniqueCode);
+                            ContentValues values = new ContentValues();
+                            values.put("payload", event.toString());
+                            db.update(TABLE, values, "event_id=?", new String[] {eventId});
+                        }
+                    }
+                } finally {
+                    cursor.close();
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
         }
 
         private long[] pendingUsage(SQLiteDatabase db, int channel) {
