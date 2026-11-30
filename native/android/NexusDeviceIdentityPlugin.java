@@ -228,6 +228,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             registrationExecutor.execute(() -> {
                 try {
                     flushOutbox();
+                    if (!prefs.edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                        throw new IllegalStateException("Recovered local SQLite retry readiness could not be persisted.");
+                    }
                 } catch (Exception queueError) {
                     android.util.Log.w("NexusDeviceIdentity", "Recovered installation local outbox remains queued for retry.", queueError);
                 }
@@ -420,6 +423,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 if (appForeground) onAppForegroundChanged(context, true);
                 try {
                     flushOutbox();
+                    if (!preferences().edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                        throw new IllegalStateException("Registered local SQLite retry readiness could not be persisted.");
+                    }
                 } catch (Exception queueError) {
                     android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics outbox retry deferred after registration.", queueError);
                 }
