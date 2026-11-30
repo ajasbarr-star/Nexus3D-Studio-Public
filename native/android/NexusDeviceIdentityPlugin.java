@@ -1153,8 +1153,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             for (int i = 0; i < values.length(); i++) {
                 JSONObject event = values.getJSONObject(i);
                 String eventId = event.optString("eventId", "");
-                if (eventId.isEmpty()) {
-                    throw new IllegalStateException("Legacy RDS outbox contains an event without a stable ID; original queue was retained.");
+                if (!eventId.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")) {
+                    throw new IllegalStateException("Legacy RDS outbox contains an invalid event ID; original queue was retained.");
                 }
                 Cursor cursor = db.query(TABLE, new String[] {"event_id"}, "event_id=?",
                         new String[] {eventId}, null, null, null, "1");
@@ -1184,7 +1184,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 for (int i = 0; i < events.length(); i++) {
                     JSONObject event = events.getJSONObject(i);
                     String eventId = event.optString("eventId", "");
-                    if (eventId.isEmpty()) throw new IllegalArgumentException("RDS event is missing its stable event ID.");
+                    if (!eventId.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")) {
+                        throw new IllegalArgumentException("RDS event is missing a valid stable UUID.");
+                    }
                     Cursor existing = db.query(TABLE, new String[] {"event_id"}, "event_id=?",
                             new String[] {eventId}, null, null, null, "1");
                     boolean duplicate;
