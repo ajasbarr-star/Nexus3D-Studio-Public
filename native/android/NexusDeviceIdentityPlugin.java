@@ -74,6 +74,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final int MAX_QUEUE = 2000;
     private static final int MAX_OUTBOX_BYTES = 10 * 1024 * 1024;
     private static final int MAX_CLOUD_OUTBOX_BYTES = 10 * 1024 * 1024;
+    private static final int MAX_CLOUD_PENDING_EVENTS = MAX_QUEUE * 2;
+    private static final int MAX_CLOUD_PENDING_BYTES = MAX_CLOUD_OUTBOX_BYTES * 2;
     private static final int MAX_BATCH = 20;
     private static final int MAX_PAYLOAD_BYTES = 120 * 1024;
     private static final int MAX_CLOUD_PAYLOAD_BYTES = 240 * 1024;
@@ -1195,13 +1197,15 @@ public class NexusDeviceIdentityPlugin extends Plugin {
 
                     int payloadBytes = event.toString().getBytes(StandardCharsets.UTF_8).length;
                     long[] ipcUsage = pendingUsage(db, CHANNEL_IPC);
-                    if (ipcUsage[0] >= MAX_QUEUE || ipcUsage[1] + payloadBytes > MAX_OUTBOX_BYTES) {
+                    long ipcAdditionalBytes = payloadBytes + (ipcUsage[0] == 0 ? 0 : 1);
+                    if (ipcUsage[0] >= MAX_QUEUE || ipcUsage[1] + ipcAdditionalBytes > MAX_OUTBOX_BYTES) {
                         throw new IllegalStateException("Local Diagnostics SQLite outbox is full; the complete batch was not accepted.");
                     }
                     if (cloudConsent) {
                         long[] cloudUsage = pendingUsage(db, CHANNEL_CLOUD);
-                        if (cloudUsage[0] >= MAX_QUEUE
-                                || cloudUsage[1] + payloadBytes > MAX_CLOUD_OUTBOX_BYTES) {
+                        long cloudAdditionalBytes = payloadBytes + (cloudUsage[0] == 0 ? 0 : 1);
+                        if (cloudUsage[0] >= MAX_CLOUD_PENDING_EVENTS
+                                || cloudUsage[1] + cloudAdditionalBytes > MAX_CLOUD_PENDING_BYTES) {
                             throw new IllegalStateException("Cloud SQLite outbox is full; the complete batch was not accepted. Existing events remain queued.");
                         }
                     }
@@ -1257,11 +1261,12 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             String column = channel == CHANNEL_IPC ? "ipc_pending" : "cloud_pending";
             Cursor cursor = db.rawQuery("SELECT payload FROM " + TABLE + " WHERE " + column + "=1", null);
             long count = 0;
-            long bytes = 0;
+            long bytes = 2; // Match the [] wrapper used by the legacy JSON-array quota.
             try {
                 while (cursor.moveToNext()) {
-                    count++;
+                    if (count > 0) bytes++; // Comma separator between JSON array entries.
                     bytes += cursor.getString(0).getBytes(StandardCharsets.UTF_8).length;
+                    count++;
                 }
             } finally {
                 cursor.close();
