@@ -58,7 +58,10 @@ test('new batches are accepted only after quota checks and one SQLite transactio
   assert.match(method, /db\.endTransaction\(\)/);
   assert.match(method, /MAX_QUEUE/);
   assert.match(method, /MAX_OUTBOX_BYTES/);
-  assert.match(method, /MAX_CLOUD_OUTBOX_BYTES/);
+  assert.match(method, /MAX_CLOUD_PENDING_EVENTS/);
+  assert.match(method, /MAX_CLOUD_PENDING_BYTES/);
+  assert.match(store, /MAX_CLOUD_PENDING_EVENTS = MAX_QUEUE \* 2/);
+  assert.match(store, /MAX_CLOUD_PENDING_BYTES = MAX_CLOUD_OUTBOX_BYTES \* 2/);
   assert.match(method, /throw new IllegalStateException\("Cloud SQLite outbox is full/);
   assert.match(method, /db\.insertOrThrow\(TABLE/);
   assert.ok(method.indexOf('db.setTransactionSuccessful()') > method.indexOf('db.insertOrThrow(TABLE'),
