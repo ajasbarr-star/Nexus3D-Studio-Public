@@ -172,7 +172,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             }
             String requestedId = call.getString("deviceId", "").trim().toLowerCase(java.util.Locale.ROOT);
             if (!isUuid(requestedId)) throw new IllegalArgumentException("Enter the valid existing Device ID.");
-            Bundle recovery = consumeDiagnosticsRecoveryGrant(requestedId);
+            Bundle recovery = getDiagnosticsRecoveryGrant(requestedId);
             if (recovery == null || !recovery.getBoolean("ok", false)) {
                 throw new IllegalStateException("Diagnostics did not provide a valid local recovery grant.");
             }
@@ -224,6 +224,11 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             }
 
             persistRestoredIdentity(prefs, requestedId, newCredential, uniqueCode);
+            // Acknowledge the local one-time grant only after the rotated credential
+            // and restored identity have been durably persisted on this installation.
+            if (!acknowledgeDiagnosticsRecoveryGrant(requestedId, grant)) {
+                android.util.Log.w("NexusDeviceIdentity", "Recovery succeeded but Diagnostics grant acknowledgement was not confirmed.");
+            }
             Identity restored = new Identity(requestedId, newCredential, uniqueCode);
             JSObject result = identityResult(restored, prefs);
             call.resolve(result);
@@ -264,7 +269,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 || prefs.contains(REGISTERED);
     }
 
-    private Bundle consumeDiagnosticsRecoveryGrant(String deviceId) {
+    private Bundle getDiagnosticsRecoveryGrant(String deviceId) {
         String[] authorities = new String[] {
                 "content://com.nexus3d.diagnostics.bridge",
                 "content://com.nexus3d.diagnostics.debug.bridge"
@@ -274,7 +279,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         for (String authority : authorities) {
             try {
                 Bundle result = getContext().getContentResolver().call(
-                        Uri.parse(authority), "consumeRecoveryGrant", null, extras
+                        Uri.parse(authority), "getRecoveryGrant", null, extras
                 );
                 if (result != null && result.getBoolean("ok", false)) return result;
             } catch (Exception unavailableOrRejected) {
@@ -282,6 +287,27 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             }
         }
         return null;
+    }
+
+    private boolean acknowledgeDiagnosticsRecoveryGrant(String deviceId, String grant) {
+        String[] authorities = new String[] {
+                "content://com.nexus3d.diagnostics.bridge",
+                "content://com.nexus3d.diagnostics.debug.bridge"
+        };
+        Bundle extras = new Bundle();
+        extras.putString("deviceId", deviceId);
+        extras.putString("recoveryGrant", grant);
+        for (String authority : authorities) {
+            try {
+                Bundle result = getContext().getContentResolver().call(
+                        Uri.parse(authority), "ackRecoveryGrant", null, extras
+                );
+                if (result != null && result.getBoolean("acknowledged", false)) return true;
+            } catch (Exception unavailableOrRejected) {
+                // Continue to the alternate Diagnostics package authority.
+            }
+        }
+        return false;
     }
 
     private void persistRestoredIdentity(SharedPreferences prefs, String deviceId,
