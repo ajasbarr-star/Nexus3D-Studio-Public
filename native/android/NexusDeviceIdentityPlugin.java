@@ -64,6 +64,8 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final String SECRET_CIPHER = "credential_cipher";
     private static final String UNIQUE_CODE_IV = "unique_code_iv";
     private static final String UNIQUE_CODE_CIPHER = "unique_code_cipher";
+    private static final String RECOVERY_ACK_IV = "recovery_ack_iv";
+    private static final String RECOVERY_ACK_CIPHER = "recovery_ack_cipher";
     private static final String OUTBOX = "rds_ipc_outbox_v1";
     private static final String CLOUD_OUTBOX = "rds_cloud_outbox_v1";
     private static final String CLOUD_OVERFLOW_OUTBOX = "rds_cloud_overflow_outbox_v1";
@@ -118,6 +120,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             result.put("cloudConsent", consent);
             call.resolve(result);
             registrationExecutor.execute(() -> {
+                retryPendingRecoveryGrantAcknowledgement(prefs, identity.installationId);
                 try {
                     RdsEventStore store = eventStore(getContext().getApplicationContext());
                     store.migrateLegacyQueues(prefs);
@@ -223,11 +226,11 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 throw new IllegalStateException("The server did not confirm recovery of the selected installation.");
             }
 
-            persistRestoredIdentity(prefs, requestedId, newCredential, uniqueCode);
+            persistRestoredIdentity(prefs, requestedId, newCredential, uniqueCode, grant);
             // Acknowledge the local one-time grant only after the rotated credential
             // and restored identity have been durably persisted on this installation.
-            if (!acknowledgeDiagnosticsRecoveryGrant(requestedId, grant)) {
-                android.util.Log.w("NexusDeviceIdentity", "Recovery succeeded but Diagnostics grant acknowledgement was not confirmed.");
+            if (!retryPendingRecoveryGrantAcknowledgement(prefs, requestedId)) {
+                android.util.Log.w("NexusDeviceIdentity", "Recovery succeeded; Diagnostics grant acknowledgement is durably queued for retry.");
             }
             Identity restored = new Identity(requestedId, newCredential, uniqueCode);
             JSObject result = identityResult(restored, prefs);
@@ -310,8 +313,24 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         return false;
     }
 
+    private boolean retryPendingRecoveryGrantAcknowledgement(SharedPreferences prefs, String deviceId) {
+        try {
+            String iv = prefs.getString(RECOVERY_ACK_IV, null);
+            String encrypted = prefs.getString(RECOVERY_ACK_CIPHER, null);
+            if (iv == null || encrypted == null) return true;
+            String grant = decryptStoredValue(iv, encrypted);
+            if (!acknowledgeDiagnosticsRecoveryGrant(deviceId, grant)) return false;
+            boolean cleared = prefs.edit().remove(RECOVERY_ACK_IV).remove(RECOVERY_ACK_CIPHER).commit();
+            if (!cleared) android.util.Log.w("NexusDeviceIdentity", "Diagnostics acknowledged recovery, but local acknowledgement journal cleanup will retry.");
+            return cleared;
+        } catch (Exception error) {
+            android.util.Log.w("NexusDeviceIdentity", "Unable to retry pending Diagnostics recovery acknowledgement.", error);
+            return false;
+        }
+    }
+
     private void persistRestoredIdentity(SharedPreferences prefs, String deviceId,
-            String credential, String uniqueCode) throws Exception {
+            String credential, String uniqueCode, String recoveryGrant) throws Exception {
         SecretKey key = getOrCreateKey();
         Cipher credentialCipher = Cipher.getInstance("AES/GCM/NoPadding");
         credentialCipher.init(Cipher.ENCRYPT_MODE, key);
@@ -319,12 +338,17 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         Cipher codeCipher = Cipher.getInstance("AES/GCM/NoPadding");
         codeCipher.init(Cipher.ENCRYPT_MODE, key);
         byte[] encryptedCode = codeCipher.doFinal(uniqueCode.getBytes(StandardCharsets.UTF_8));
+        Cipher grantCipher = Cipher.getInstance("AES/GCM/NoPadding");
+        grantCipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] encryptedGrant = grantCipher.doFinal(recoveryGrant.getBytes(StandardCharsets.UTF_8));
         boolean saved = prefs.edit()
                 .putString(ID, deviceId)
                 .putString(SECRET_IV, Base64.encodeToString(credentialCipher.getIV(), Base64.NO_WRAP))
                 .putString(SECRET_CIPHER, Base64.encodeToString(encryptedCredential, Base64.NO_WRAP))
                 .putString(UNIQUE_CODE_IV, Base64.encodeToString(codeCipher.getIV(), Base64.NO_WRAP))
                 .putString(UNIQUE_CODE_CIPHER, Base64.encodeToString(encryptedCode, Base64.NO_WRAP))
+                .putString(RECOVERY_ACK_IV, Base64.encodeToString(grantCipher.getIV(), Base64.NO_WRAP))
+                .putString(RECOVERY_ACK_CIPHER, Base64.encodeToString(encryptedGrant, Base64.NO_WRAP))
                 .putBoolean(REGISTERED, true)
                 .commit();
         if (!saved) throw new IllegalStateException("Unable to persist the restored identity securely.");
