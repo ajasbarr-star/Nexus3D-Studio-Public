@@ -1119,6 +1119,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
 
     private Identity loadOrCreate(Context context, String legacyId) throws Exception {
         SharedPreferences prefs = preferences();
+        if (prefs.contains(PENDING_RECOVERY_ID)) {
+            throw new IllegalStateException("A pending existing-device recovery must be resumed before creating a new installation identity.");
+        }
         String installationId = prefs.getString(ID, null);
         String iv = prefs.getString(SECRET_IV, null);
         String encrypted = prefs.getString(SECRET_CIPHER, null);
