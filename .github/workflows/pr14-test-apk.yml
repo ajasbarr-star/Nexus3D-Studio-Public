@@ -153,8 +153,10 @@ jobs:
           Commit: ${GITHUB_SHA}
           GitHub Actions Run: ${GITHUB_RUN_NUMBER}
           Package ID: ${PACKAGE_ID}
-          Build type: Debug (debug-signed by Android build tools; not a release-signed APK)
-          Release keystore used: No
+          Build type: Debug (signed with the trusted Nexus3D Test keystore for Diagnostics IPC compatibility)
+          Test keystore used: Yes
+          Production/Original signing key used: No
+          Diagnostics trusted certificate SHA-256: 99096295753f31b52fb01be570ab377ea61f4a64d40cd8d32e7e36ebc285472b
           Original APK modified: No
           APK filename: ${APK_NAME}
           APK size: ${APK_SIZE} bytes
