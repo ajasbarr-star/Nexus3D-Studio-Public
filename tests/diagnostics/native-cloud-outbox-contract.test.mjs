@@ -98,6 +98,24 @@ test('successful enqueue response is returned only after SQLite enqueue returns'
   assert.match(enqueue, /result\.put\("cloudQueueFull", false\)/);
 });
 
+test('acknowledgments are restricted to event IDs in the submitted batch', () => {
+  assert.match(ipcFlush, /acknowledgedIds\.retainAll\(submittedIds\)/);
+  assert.match(cloudFlush, /acknowledgedIds\.retainAll\(submittedIds\)/);
+  const retryStart = source.indexOf('private static void retryLocalOutbox(Context context)');
+  const retryEnd = source.indexOf('private void scheduleCloudOutboxFlush()', retryStart);
+  const retry = source.slice(retryStart, retryEnd);
+  assert.match(retry, /acknowledged\.retainAll\(submitted\)/);
+});
+
+test('local SQLite delivery retries from the foreground heartbeat and after app startup', () => {
+  assert.match(source, /sendBridgeHeartbeat\(context\); retryLocalOutbox\(context\)/);
+  const startupStart = source.indexOf('public void getOrCreateIdentity(PluginCall call)');
+  const startupEnd = source.indexOf('public synchronized void registerNewInstallation', startupStart);
+  const startup = source.slice(startupStart, startupEnd);
+  assert.match(startup, /store\.migrateLegacyQueues\(prefs\)/);
+  assert.match(startup, /flushOutbox\(\)/);
+});
+
 test('RDS flush reports SQLite pending counts instead of legacy preference queue lengths', () => {
   const flushStart = source.indexOf('public synchronized void flushRdsOutbox(PluginCall call)');
   const flushEnd = source.indexOf('private JSONObject toBridgeEvent(', flushStart);
