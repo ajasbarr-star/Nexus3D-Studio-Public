@@ -114,9 +114,20 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             result.put("registered", prefs.getBoolean(REGISTERED, false));
             result.put("cloudConsent", consent);
             call.resolve(result);
-            if (consent && !prefs.getBoolean(REGISTERED, false)) {
-                registrationExecutor.execute(() -> registerWithBackend(identity));
-            }
+            registrationExecutor.execute(() -> {
+                try {
+                    RdsEventStore store = eventStore(getContext().getApplicationContext());
+                    store.migrateLegacyQueues(prefs);
+                    flushOutbox();
+                } catch (Exception queueError) {
+                    android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics outbox recovery deferred; SQLite events remain queued.", queueError);
+                }
+                if (consent && !prefs.getBoolean(REGISTERED, false)) {
+                    registerWithBackend(identity);
+                } else if (consent) {
+                    flushCloudOutbox(getContext().getApplicationContext(), identity.credential);
+                }
+            });
         } catch (Exception error) {
             android.util.Log.e("NexusDeviceIdentity", "Identity continuity check failed; refusing to generate a replacement.", error);
             call.reject("Existing Nexus3D installation identity is incomplete or unreadable. No replacement ID was created.", error);
@@ -1125,13 +1136,15 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             } finally {
                 db.endTransaction();
             }
-            return inserted;
+            return events.length();
         }
 
         synchronized void ensureUniqueCode(String uniqueCode) throws Exception {
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransaction();
             try {
+                java.util.ArrayList<ContentValues> updates = new java.util.ArrayList<>();
+                java.util.ArrayList<String> ids = new java.util.ArrayList<>();
                 Cursor cursor = db.query(TABLE, new String[] {"event_id", "payload"},
                         null, null, null, null, null);
                 try {
@@ -1142,11 +1155,15 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                             event.put("uniqueCode", uniqueCode);
                             ContentValues values = new ContentValues();
                             values.put("payload", event.toString());
-                            db.update(TABLE, values, "event_id=?", new String[] {eventId});
+                            ids.add(eventId);
+                            updates.add(values);
                         }
                     }
                 } finally {
                     cursor.close();
+                }
+                for (int i = 0; i < ids.size(); i++) {
+                    db.update(TABLE, updates.get(i), "event_id=?", new String[] {ids.get(i)});
                 }
                 db.setTransactionSuccessful();
             } finally {
