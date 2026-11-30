@@ -68,6 +68,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final String CLOUD_OUTBOX = "rds_cloud_outbox_v1";
     private static final String CLOUD_OVERFLOW_OUTBOX = "rds_cloud_overflow_outbox_v1";
     private static final String SQLITE_MIGRATED = "rds_sqlite_outbox_migrated_v1";
+    private static final String LOCAL_OUTBOX_READY = "rds_sqlite_local_retry_ready_v1";
     private static volatile RdsEventStore RDS_EVENT_STORE;
     private static final String NEXT_SEQUENCE = "rds_ipc_next_sequence_v1";
     private static final int MAX_QUEUE = 2000;
@@ -119,6 +120,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     RdsEventStore store = eventStore(getContext().getApplicationContext());
                     store.migrateLegacyQueues(prefs);
                     flushOutbox();
+                    if (!prefs.edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                        throw new IllegalStateException("Local SQLite retry readiness could not be persisted.");
+                    }
                 } catch (Exception queueError) {
                     android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics outbox recovery deferred; SQLite events remain queued.", queueError);
                 }
@@ -640,6 +644,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             }
             int accepted = store.enqueue(prepared, cloudConsent);
             int acknowledged = flushOutbox();
+            if (!prefs.edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                throw new IllegalStateException("Local SQLite retry readiness could not be persisted.");
+            }
             int pending = store.pendingCount(RdsEventStore.CHANNEL_IPC);
             if (cloudConsent) scheduleCloudOutboxFlush();
             int cloudPending = store.pendingCount(RdsEventStore.CHANNEL_CLOUD);
@@ -663,6 +670,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     public synchronized void flushRdsOutbox(PluginCall call) {
         try {
             int acknowledged = flushOutbox();
+            if (!preferences().edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                throw new IllegalStateException("Local SQLite retry readiness could not be persisted.");
+            }
             boolean cloudConsent = hasCurrentConsent(preferences());
             if (cloudConsent) scheduleCloudOutboxFlush();
             RdsEventStore store = eventStore(getContext().getApplicationContext());
@@ -798,6 +808,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static void retryLocalOutbox(Context context) {
         try {
             SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            if (!prefs.getBoolean(LOCAL_OUTBOX_READY, false)) return;
             RdsEventStore store = eventStore(context.getApplicationContext());
             store.migrateLegacyQueues(prefs);
             String[] authorities = new String[] {
@@ -1136,7 +1147,9 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             for (int i = 0; i < values.length(); i++) {
                 JSONObject event = values.getJSONObject(i);
                 String eventId = event.optString("eventId", "");
-                if (eventId.isEmpty()) continue;
+                if (eventId.isEmpty()) {
+                    throw new IllegalStateException("Legacy RDS outbox contains an event without a stable ID; original queue was retained.");
+                }
                 Cursor cursor = db.query(TABLE, new String[] {"event_id"}, "event_id=?",
                         new String[] {eventId}, null, null, null, "1");
                 boolean exists;
@@ -1161,7 +1174,6 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         synchronized int enqueue(JSONArray events, boolean cloudConsent) throws Exception {
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransaction();
-            int inserted = 0;
             try {
                 for (int i = 0; i < events.length(); i++) {
                     JSONObject event = events.getJSONObject(i);
@@ -1193,7 +1205,6 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     row.put("ipc_retry_count", 0);
                     row.put("created_at", event.optLong("timestampEpochMs", System.currentTimeMillis()));
                     db.insertOrThrow(TABLE, null, row);
-                    inserted++;
                 }
                 db.setTransactionSuccessful();
             } finally {
