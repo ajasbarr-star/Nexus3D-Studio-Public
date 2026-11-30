@@ -523,7 +523,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     .create();
             dialog.setOnDismissListener(d -> ENROLLMENT_PROMPT_VISIBLE.set(false));
             dialog.setOnShowListener(ignored -> dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-                String challenge = challengeInput.getText().toString().trim();
+                String challenge = challengeInput.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
                 if (!challenge.matches("(?i)^[0-9a-f]{48}$")) {
                     challengeInput.setError("Enter the valid 48-character challenge.");
                     return;
