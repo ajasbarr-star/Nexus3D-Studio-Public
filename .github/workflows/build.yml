@@ -2,13 +2,17 @@ name: Nexus3D Build Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'fix/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'feature/**']
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout source
@@ -25,5 +29,49 @@ jobs:
       - name: Run regression suites
         run: npm run verify:rds && npm run verify:dfi && npm run test:rig && npm run test:logcat
 
-      - name: Build Nexus3D
+      - name: Build Nexus3D web assets
         run: npm run build
+
+  native-android-compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Configure Android SDK
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Install dependencies and build web assets
+        run: |
+          npm install
+          npm run build
+
+      - name: Generate temporary Capacitor Android project
+        run: npx cap add android
+
+      - name: Add Nexus3D native identity plugin source for compile validation
+        run: |
+          mkdir -p android/app/src/main/java/com/nexus3d/studio/test
+          cp native/android/NexusDeviceIdentityPlugin.java android/app/src/main/java/com/nexus3d/studio/test/NexusDeviceIdentityPlugin.java
+
+      - name: Compile Android Java sources (no APK packaging or signing)
+        working-directory: android
+        run: ./gradlew :app:compileDebugJavaWithJavac --no-daemon

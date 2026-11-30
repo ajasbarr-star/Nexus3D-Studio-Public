@@ -1,0 +1,111 @@
+name: Nexus3D PR14 Test APK (Debug Only)
+
+on:
+  push:
+    branches:
+      - fix/rds-cloud-outbox-durability-20261130
+  workflow_dispatch:
+
+concurrency:
+  group: nexus3d-pr14-test-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout PR14 source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run regression suites
+        run: npm run verify:rds && npm run verify:dfi && npm run test:rig && npm run test:logcat
+
+      - name: Build Nexus3D web assets
+        run: npm run build
+
+      - name: Generate native Android project
+        run: npx cap add android
+
+      - name: Apply Nexus3D Test native activity and plugins
+        run: |
+          TEST_JAVA_DIR="android/app/src/main/java/com/nexus3d/studio/test"
+          mkdir -p "$TEST_JAVA_DIR"
+          cp native/android/MainActivity.java "$TEST_JAVA_DIR/MainActivity.java"
+          cp native/android/NexusProjectFilesPlugin.java "$TEST_JAVA_DIR/NexusProjectFilesPlugin.java"
+          cp native/android/NexusDeviceIdentityPlugin.java "$TEST_JAVA_DIR/NexusDeviceIdentityPlugin.java"
+
+      - name: Sync Capacitor plugins
+        run: npx cap sync android
+
+      - name: Verify Test application ID before packaging
+        run: |
+          grep -q "appId: 'com.nexus3d.studio.test'" capacitor.config.ts
+          grep -q 'package com.nexus3d.studio.test;' native/android/MainActivity.java
+          grep -q 'registerPlugin(NexusDeviceIdentityPlugin.class)' native/android/MainActivity.java
+          grep -q 'registerPlugin(NexusProjectFilesPlugin.class)' native/android/MainActivity.java
+
+      - name: Build unsigned debug Test APK (no release keys)
+        working-directory: android
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Verify APK package identity and rename artifact
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          test -n "$AAPT"
+          PACKAGE_ID="$("$AAPT" dump badging "$APK" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1)"
+          if [ "$PACKAGE_ID" != "com.nexus3d.studio.test" ]; then
+            echo "::error::Unexpected APK package ID: $PACKAGE_ID"
+            exit 1
+          fi
+          APK_NAME="Nexus3D_Test_PR14_run${GITHUB_RUN_NUMBER}_${GITHUB_SHA::7}.apk"
+          mkdir -p dist/nexus3d-pr14-test
+          cp "$APK" "dist/nexus3d-pr14-test/$APK_NAME"
+          APK_SIZE="$(stat -c '%s' "dist/nexus3d-pr14-test/$APK_NAME")"
+          cat > dist/nexus3d-pr14-test/BUILD_INFO.txt <<EOF
+          Purpose: PR #14 SQLite Durable Outbox runtime test candidate
+          Repository: ${GITHUB_REPOSITORY}
+          Branch: ${GITHUB_REF_NAME}
+          Commit: ${GITHUB_SHA}
+          GitHub Actions Run: ${GITHUB_RUN_NUMBER}
+          Package ID: ${PACKAGE_ID}
+          Build type: Debug (debug-signed by Android build tools; not a release-signed APK)
+          Release keystore used: No
+          Original APK modified: No
+          APK filename: ${APK_NAME}
+          APK size: ${APK_SIZE} bytes
+          EOF
+          cat dist/nexus3d-pr14-test/BUILD_INFO.txt
+
+      - name: Upload PR14 Test APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nexus3D_Test_PR14_run${{ github.run_number }}_${{ github.sha }}
+          path: dist/nexus3d-pr14-test/
+          if-no-files-found: error
+          retention-days: 14

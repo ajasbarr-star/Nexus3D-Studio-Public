@@ -12,6 +12,10 @@ import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import java.io.File;
 import android.content.SharedPreferences;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
 import android.content.ContentResolver;
 import android.net.Uri;
 import android.os.Bundle;
@@ -63,10 +67,15 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     private static final String OUTBOX = "rds_ipc_outbox_v1";
     private static final String CLOUD_OUTBOX = "rds_cloud_outbox_v1";
     private static final String CLOUD_OVERFLOW_OUTBOX = "rds_cloud_overflow_outbox_v1";
+    private static final String SQLITE_MIGRATED = "rds_sqlite_outbox_migrated_v1";
+    private static final String LOCAL_OUTBOX_READY = "rds_sqlite_local_retry_ready_v1";
+    private static volatile RdsEventStore RDS_EVENT_STORE;
     private static final String NEXT_SEQUENCE = "rds_ipc_next_sequence_v1";
     private static final int MAX_QUEUE = 2000;
     private static final int MAX_OUTBOX_BYTES = 10 * 1024 * 1024;
     private static final int MAX_CLOUD_OUTBOX_BYTES = 10 * 1024 * 1024;
+    private static final int MAX_CLOUD_PENDING_EVENTS = MAX_QUEUE * 2;
+    private static final int MAX_CLOUD_PENDING_BYTES = MAX_CLOUD_OUTBOX_BYTES * 2;
     private static final int MAX_BATCH = 20;
     private static final int MAX_PAYLOAD_BYTES = 120 * 1024;
     private static final int MAX_CLOUD_PAYLOAD_BYTES = 240 * 1024;
@@ -108,9 +117,23 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             result.put("registered", prefs.getBoolean(REGISTERED, false));
             result.put("cloudConsent", consent);
             call.resolve(result);
-            if (consent && !prefs.getBoolean(REGISTERED, false)) {
-                registrationExecutor.execute(() -> registerWithBackend(identity));
-            }
+            registrationExecutor.execute(() -> {
+                try {
+                    RdsEventStore store = eventStore(getContext().getApplicationContext());
+                    store.migrateLegacyQueues(prefs);
+                    flushOutbox();
+                    if (!prefs.edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                        throw new IllegalStateException("Local SQLite retry readiness could not be persisted.");
+                    }
+                } catch (Exception queueError) {
+                    android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics outbox recovery deferred; SQLite events remain queued.", queueError);
+                }
+                if (consent && !prefs.getBoolean(REGISTERED, false)) {
+                    registerWithBackend(identity);
+                } else if (consent) {
+                    flushCloudOutbox(getContext().getApplicationContext(), identity.credential);
+                }
+            });
         } catch (Exception error) {
             android.util.Log.e("NexusDeviceIdentity", "Identity continuity check failed; refusing to generate a replacement.", error);
             call.reject("Existing Nexus3D installation identity is incomplete or unreadable. No replacement ID was created.", error);
@@ -204,12 +227,20 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             Identity restored = new Identity(requestedId, newCredential, uniqueCode);
             JSObject result = identityResult(restored, prefs);
             call.resolve(result);
-            if (hasCurrentConsent(prefs)) {
-                registrationExecutor.execute(() -> {
+            registrationExecutor.execute(() -> {
+                try {
+                    flushOutbox();
+                    if (!prefs.edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                        throw new IllegalStateException("Recovered local SQLite retry readiness could not be persisted.");
+                    }
+                } catch (Exception queueError) {
+                    android.util.Log.w("NexusDeviceIdentity", "Recovered installation local outbox remains queued for retry.", queueError);
+                }
+                if (hasCurrentConsent(prefs)) {
                     if (appForeground) onAppForegroundChanged(getContext().getApplicationContext(), true);
                     flushCloudOutbox(getContext().getApplicationContext(), newCredential);
-                });
-            }
+                }
+            });
         } catch (Exception error) {
             android.util.Log.w("NexusDeviceIdentity", "Existing installation recovery failed closed.", error);
             call.reject("Unable to restore this installation. No replacement identity was registered.", error);
@@ -392,6 +423,14 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     throw new IllegalStateException("Unable to persist registration state.");
                 }
                 if (appForeground) onAppForegroundChanged(context, true);
+                try {
+                    flushOutbox();
+                    if (!preferences().edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                        throw new IllegalStateException("Registered local SQLite retry readiness could not be persisted.");
+                    }
+                } catch (Exception queueError) {
+                    android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics outbox retry deferred after registration.", queueError);
+                }
                 flushCloudOutbox(context, identity.credential);
             } else {
                 android.util.Log.w("NexusDeviceIdentity", "Automatic registration deferred: HTTP " + status);
@@ -487,7 +526,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             if (foreground) {
                 if (bridgeHeartbeatTask == null || bridgeHeartbeatTask.isCancelled() || bridgeHeartbeatTask.isDone()) {
                     bridgeHeartbeatTask = PRESENCE_EXECUTOR.scheduleAtFixedRate(
-                        () -> sendBridgeHeartbeat(context), 0, 30, TimeUnit.SECONDS
+                        () -> { sendBridgeHeartbeat(context); retryLocalOutbox(context); }, 0, 30, TimeUnit.SECONDS
                     );
                 }
             } else if (bridgeHeartbeatTask != null) {
@@ -596,98 +635,61 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         }
     }
 
-    /** Accepts only newly captured RDS events. The durable queue is separate from RDS report stores. */
+    /** Accept RDS events only after one SQLite transaction durably records every required delivery. */
     @PluginMethod
     public synchronized void enqueueRdsEvents(PluginCall call) {
         try {
             String deviceId = call.getString("deviceId", "");
             if (!isUuid(deviceId)) throw new IllegalArgumentException("Canonical installation UUID is required.");
-            String eventsJson = call.getString("eventsJson", "[]");
-            JSONArray incoming = new JSONArray(eventsJson);
+            JSONArray incoming = new JSONArray(call.getString("eventsJson", "[]"));
             SharedPreferences prefs = preferences();
-            JSONArray queue = new JSONArray(prefs.getString(OUTBOX, "[]"));
-            Set<String> known = new HashSet<>();
-            for (int i = 0; i < queue.length(); i++) known.add(queue.getJSONObject(i).optString("eventId"));
-
             boolean cloudConsent = hasCurrentConsent(prefs);
-            JSONArray cloudQueue = new JSONArray(prefs.getString(CLOUD_OUTBOX, "[]"));
-            JSONArray cloudOverflow = new JSONArray(prefs.getString(CLOUD_OVERFLOW_OUTBOX, "[]"));
-            Set<String> knownCloud = new HashSet<>();
-            for (int i = 0; i < cloudQueue.length(); i++) knownCloud.add(cloudQueue.getJSONObject(i).optString("eventId"));
-            for (int i = 0; i < cloudOverflow.length(); i++) knownCloud.add(cloudOverflow.getJSONObject(i).optString("eventId"));
-            boolean cloudQueueFull = false;
-
+            RdsEventStore store = eventStore(getContext().getApplicationContext());
+            store.migrateLegacyQueues(prefs);
+            JSONArray prepared = new JSONArray();
             for (int i = 0; i < incoming.length(); i++) {
-                JSONObject source = incoming.getJSONObject(i);
-                JSONObject event = toBridgeEvent(source, deviceId, prefs);
-                String eventId = event.getString("eventId");
-                if (known.add(eventId)) {
-                    if (queue.length() >= MAX_QUEUE) throw new IllegalStateException("Diagnostics IPC outbox is full; unsent events were retained and new events were not accepted.");
-                    JSONArray trialQueue = new JSONArray(queue.toString());
-                    trialQueue.put(event);
-                    if (trialQueue.toString().getBytes(StandardCharsets.UTF_8).length > MAX_OUTBOX_BYTES) {
-                        throw new IllegalStateException("Diagnostics IPC outbox reached its byte limit; unsent events were retained.");
-                    }
-                    queue.put(event);
-                }
-                if (cloudConsent && knownCloud.add(eventId)) {
-                    JSONObject cloudCopy = new JSONObject(event.toString());
-                    if (canAppendCloudEvent(cloudQueue, cloudCopy)) {
-                        cloudQueue.put(cloudCopy);
-                    } else if (canAppendCloudEvent(cloudOverflow, cloudCopy)) {
-                        // Keep cloud overflow durable instead of dropping consented events
-                        // merely because the active upload queue reached its first limit.
-                        cloudOverflow.put(cloudCopy);
-                    } else {
-                        cloudQueueFull = true;
-                    }
-                }
+                prepared.put(toBridgeEvent(incoming.getJSONObject(i), deviceId, prefs));
             }
-            SharedPreferences.Editor outboxUpdate = prefs.edit().putString(OUTBOX, queue.toString());
-            if (cloudConsent) {
-                outboxUpdate.putString(CLOUD_OUTBOX, cloudQueue.toString())
-                        .putString(CLOUD_OVERFLOW_OUTBOX, cloudOverflow.toString());
-            }
-            if (!outboxUpdate.commit()) {
-                throw new IllegalStateException("Unable to persist local diagnostics outboxes.");
-            }
-            // A successful commit above persisted the IPC and both consented cloud queues.
-            boolean cloudQueuePersisted = true;
-            if (cloudQueueFull) {
-                android.util.Log.w("NexusDeviceIdentity", "Cloud outbox is full; pending cloud events were retained and new cloud events were not queued.");
-            }
-
+            int accepted = store.enqueue(prepared, cloudConsent);
             int acknowledged = flushOutbox();
-            int pending = new JSONArray(prefs.getString(OUTBOX, "[]")).length();
+            if (!prefs.edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                throw new IllegalStateException("Local SQLite retry readiness could not be persisted.");
+            }
+            int pending = store.pendingCount(RdsEventStore.CHANNEL_IPC);
             if (cloudConsent) scheduleCloudOutboxFlush();
-            int cloudPending = new JSONArray(prefs.getString(CLOUD_OUTBOX, "[]")).length()
-                    + new JSONArray(prefs.getString(CLOUD_OVERFLOW_OUTBOX, "[]")).length();
+            int cloudPending = store.pendingCount(RdsEventStore.CHANNEL_CLOUD);
             JSObject result = new JSObject();
-            result.put("accepted", incoming.length());
+            result.put("accepted", accepted);
             result.put("acknowledged", acknowledged);
             result.put("pending", pending);
             result.put("cloudPending", cloudPending);
             result.put("cloudConsent", cloudConsent);
-            result.put("cloudQueueFull", cloudQueueFull);
-            result.put("cloudQueuePersisted", cloudQueuePersisted);
+            result.put("cloudQueueFull", false);
+            result.put("cloudQueuePersisted", cloudConsent);
+            result.put("durableStore", "sqlite");
             call.resolve(result);
         } catch (Exception error) {
-            android.util.Log.w("NexusDeviceIdentity", "RDS IPC events remain pending or were rejected.", error);
-            call.reject("Unable to enqueue or deliver RDS diagnostics events.", error);
+            android.util.Log.w("NexusDeviceIdentity", "RDS event batch was not accepted or delivered; durable pending events were retained.", error);
+            call.reject("Unable to durably enqueue or deliver RDS diagnostics events.", error);
         }
     }
+
     @PluginMethod
     public synchronized void flushRdsOutbox(PluginCall call) {
         try {
             int acknowledged = flushOutbox();
+            if (!preferences().edit().putBoolean(LOCAL_OUTBOX_READY, true).commit()) {
+                throw new IllegalStateException("Local SQLite retry readiness could not be persisted.");
+            }
             boolean cloudConsent = hasCurrentConsent(preferences());
             if (cloudConsent) scheduleCloudOutboxFlush();
+            RdsEventStore store = eventStore(getContext().getApplicationContext());
             JSObject result = new JSObject();
             result.put("acknowledged", acknowledged);
-            result.put("pending", new JSONArray(preferences().getString(OUTBOX, "[]")).length());
-            result.put("cloudPending", new JSONArray(preferences().getString(CLOUD_OUTBOX, "[]")).length()
-                    + new JSONArray(preferences().getString(CLOUD_OVERFLOW_OUTBOX, "[]")).length());
+            result.put("pending", store.pendingCount(RdsEventStore.CHANNEL_IPC));
+            result.put("cloudPending", store.pendingCount(RdsEventStore.CHANNEL_CLOUD));
             result.put("cloudConsent", cloudConsent);
+            result.put("durableStore", "sqlite");
             call.resolve(result);
         } catch (Exception error) {
             call.reject("Diagnostics IPC outbox flush failed; pending events were retained.", error);
@@ -748,86 +750,42 @@ public class NexusDeviceIdentityPlugin extends Plugin {
 
     private int flushOutbox() throws Exception {
         SharedPreferences prefs = preferences();
-        JSONArray queue = new JSONArray(prefs.getString(OUTBOX, "[]"));
+        RdsEventStore store = eventStore(getContext().getApplicationContext());
+        store.migrateLegacyQueues(prefs);
         String uniqueCode = getOrCreateUniqueCode(prefs);
-        boolean queueUpdated = false;
-        for (int i = 0; i < queue.length(); i++) {
-            JSONObject pending = queue.getJSONObject(i);
-            if (pending.optString("uniqueCode").isBlank()) {
-                pending.put("uniqueCode", uniqueCode);
-                queueUpdated = true;
-            }
-        }
-        if (queueUpdated && !prefs.edit().putString(OUTBOX, queue.toString()).commit()) {
-            throw new IllegalStateException("Unable to attach installation Unique Code to pending reports.");
-        }
+        store.ensureUniqueCode(uniqueCode);
         int totalAcknowledged = 0;
         int consecutiveUnacknowledged = 0;
         String[] authorities = new String[] {
                 "content://com.nexus3d.diagnostics.bridge",
                 "content://com.nexus3d.diagnostics.debug.bridge"
         };
-
-        while (queue.length() > 0) {
-            int passLimit = queue.length();
-            JSONArray batch = new JSONArray();
-            int end = Math.min(queue.length(), MAX_BATCH);
-            for (int i = 0; i < end; i++) {
-                JSONObject candidate = queue.getJSONObject(i);
-                JSONArray trial = new JSONArray(batch.toString());
-                trial.put(candidate);
-                if (trial.toString().getBytes(StandardCharsets.UTF_8).length > MAX_PAYLOAD_BYTES) break;
-                batch.put(candidate);
-            }
+        while (store.pendingCount(RdsEventStore.CHANNEL_IPC) > 0) {
+            int passLimit = store.pendingCount(RdsEventStore.CHANNEL_IPC);
+            JSONArray batch = store.readPending(RdsEventStore.CHANNEL_IPC, MAX_BATCH, MAX_PAYLOAD_BYTES);
             if (batch.length() == 0) break;
-
             Bundle response = callDiagnosticsProvider(batch, authorities);
-            // A single invalid event can reject an otherwise valid batch. Isolate the
-            // head event before deciding whether the provider itself is unavailable.
             if (response == null && batch.length() > 1) {
-                JSONArray single = new JSONArray().put(queue.getJSONObject(0));
-                response = callDiagnosticsProvider(single, authorities);
+                response = callDiagnosticsProvider(new JSONArray().put(batch.getJSONObject(0)), authorities);
             }
-
+            Set<String> submittedIds = new HashSet<>();
+            for (int i = 0; i < batch.length(); i++) {
+                submittedIds.add(batch.getJSONObject(i).optString("eventId"));
+            }
             Set<String> acknowledgedIds = new HashSet<>();
             if (response != null && response.getBoolean("ok", false)) {
                 java.util.ArrayList<String> ack = response.getStringArrayList("acknowledgedEventIds");
                 if (ack != null) acknowledgedIds.addAll(ack);
             }
-
-            JSONArray remaining = new JSONArray();
-            int removed = 0;
-            for (int i = 0; i < queue.length(); i++) {
-                JSONObject item = queue.getJSONObject(i);
-                if (acknowledgedIds.contains(item.optString("eventId"))) {
-                    removed++;
-                } else {
-                    remaining.put(item);
-                }
-            }
-
+            acknowledgedIds.retainAll(submittedIds);
+            int removed = store.acknowledge(RdsEventStore.CHANNEL_IPC, acknowledgedIds);
             if (removed > 0) {
-                if (!prefs.edit().putString(OUTBOX, remaining.toString()).commit()) {
-                    throw new IllegalStateException("Unable to persist IPC acknowledgments.");
-                }
                 totalAcknowledged += removed;
-                queue = remaining;
                 consecutiveUnacknowledged = 0;
                 continue;
             }
-
-            // Preserve the original event and its ID. Move an unacknowledged head
-            // event to the tail after one failed isolated attempt so it cannot block
-            // later valid records. If every event fails, stop after one complete pass.
-            JSONObject deferred = queue.getJSONObject(0);
-            deferred.put("ipcRetryCount", deferred.optInt("ipcRetryCount", 0) + 1);
-            JSONArray rotated = new JSONArray();
-            for (int i = 1; i < queue.length(); i++) rotated.put(queue.getJSONObject(i));
-            rotated.put(deferred);
-            if (!prefs.edit().putString(OUTBOX, rotated.toString()).commit()) {
-                throw new IllegalStateException("Unable to persist deferred IPC event order.");
-            }
-            queue = rotated;
+            String headId = batch.getJSONObject(0).optString("eventId", "");
+            if (!headId.isEmpty()) store.incrementIpcRetry(headId);
             consecutiveUnacknowledged++;
             if (consecutiveUnacknowledged >= passLimit) break;
         }
@@ -835,19 +793,63 @@ public class NexusDeviceIdentityPlugin extends Plugin {
     }
 
     private Bundle callDiagnosticsProvider(JSONArray batch, String[] authorities) {
+        return callDiagnosticsProvider(getContext(), batch, authorities);
+    }
+
+    private static Bundle callDiagnosticsProvider(Context context, JSONArray batch, String[] authorities) {
         Bundle extras = new Bundle();
         extras.putString("eventsJson", batch.toString());
         for (String authority : authorities) {
             try {
-                Bundle response = getContext().getContentResolver().call(
+                Bundle response = context.getContentResolver().call(
                         Uri.parse(authority), "ingestBatch", null, extras
                 );
                 if (response != null && response.getBoolean("ok", false)) return response;
             } catch (Exception unavailableOrRejected) {
-                // Try the alternate installed package, then let the caller retain/reorder the event.
+                // Try the alternate installed package, then retain the durable event if unavailable.
             }
         }
         return null;
+    }
+
+    /** Retry the local Diagnostics channel while the Editor is foregrounded, including after restart. */
+    private static void retryLocalOutbox(Context context) {
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            if (!prefs.getBoolean(LOCAL_OUTBOX_READY, false)) return;
+            RdsEventStore store = eventStore(context.getApplicationContext());
+            store.migrateLegacyQueues(prefs);
+            String[] authorities = new String[] {
+                    "content://com.nexus3d.diagnostics.bridge",
+                    "content://com.nexus3d.diagnostics.debug.bridge"
+            };
+            while (store.pendingCount(RdsEventStore.CHANNEL_IPC) > 0) {
+                JSONArray batch = store.readPending(RdsEventStore.CHANNEL_IPC, MAX_BATCH, MAX_PAYLOAD_BYTES);
+                if (batch.length() == 0) return;
+                Bundle response = callDiagnosticsProvider(context, batch, authorities);
+                if (response == null && batch.length() > 1) {
+                    response = callDiagnosticsProvider(context,
+                            new JSONArray().put(batch.getJSONObject(0)), authorities);
+                }
+                Set<String> submitted = new HashSet<>();
+                for (int i = 0; i < batch.length(); i++) {
+                    submitted.add(batch.getJSONObject(i).optString("eventId"));
+                }
+                Set<String> acknowledged = new HashSet<>();
+                if (response != null && response.getBoolean("ok", false)) {
+                    java.util.ArrayList<String> ids = response.getStringArrayList("acknowledgedEventIds");
+                    if (ids != null) acknowledged.addAll(ids);
+                }
+                acknowledged.retainAll(submitted);
+                if (store.acknowledge(RdsEventStore.CHANNEL_IPC, acknowledged) == 0) {
+                    String headId = batch.getJSONObject(0).optString("eventId", "");
+                    if (!headId.isEmpty()) store.incrementIpcRetry(headId);
+                    return;
+                }
+            }
+        } catch (Exception error) {
+            android.util.Log.w("NexusDeviceIdentity", "Local Diagnostics retry deferred; SQLite events remain queued.", error);
+        }
     }
 
     private void scheduleCloudOutboxFlush() {
@@ -865,31 +867,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         });
     }
 
-    private static boolean canAppendCloudEvent(JSONArray queue, JSONObject event) throws Exception {
-        if (queue.length() >= MAX_QUEUE) return false;
-        JSONArray trial = new JSONArray(queue.toString());
-        trial.put(event);
-        return trial.toString().getBytes(StandardCharsets.UTF_8).length <= MAX_CLOUD_OUTBOX_BYTES;
-    }
-
-    /** Move durable overflow events into the active cloud queue whenever upload ACKs free space. */
-    private static void promoteCloudOverflow(SharedPreferences prefs) throws Exception {
-        JSONArray active = new JSONArray(prefs.getString(CLOUD_OUTBOX, "[]"));
-        JSONArray overflow = new JSONArray(prefs.getString(CLOUD_OVERFLOW_OUTBOX, "[]"));
-        if (overflow.length() == 0) return;
-        JSONArray remaining = new JSONArray();
-        for (int i = 0; i < overflow.length(); i++) {
-            JSONObject event = overflow.getJSONObject(i);
-            if (canAppendCloudEvent(active, event)) active.put(event);
-            else remaining.put(event);
-        }
-        if (!prefs.edit().putString(CLOUD_OUTBOX, active.toString())
-                .putString(CLOUD_OVERFLOW_OUTBOX, remaining.toString()).commit()) {
-            throw new IllegalStateException("Unable to promote durable cloud overflow events.");
-        }
-    }
-
-    /** Cloud delivery has its own durable queue and ACK lifecycle, separate from local IPC ACKs. */
+    /** Cloud delivery uses its own SQLite ACK flag; local Diagnostics ACKs cannot delete cloud-pending events. */
     private static void flushCloudOutbox(Context context, String credential) {
         synchronized (CLOUD_FLUSH_LOCK) {
             HttpURLConnection connection = null;
@@ -897,23 +875,21 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
                 if (!hasCurrentConsent(prefs) || !prefs.getBoolean(REGISTERED, false)) return;
                 if (credential == null || credential.length() != 64) return;
-
-                promoteCloudOverflow(prefs);
-                JSONArray queue = new JSONArray(prefs.getString(CLOUD_OUTBOX, "[]"));
-                while (queue.length() > 0) {
+                RdsEventStore store = eventStore(context.getApplicationContext());
+                store.migrateLegacyQueues(prefs);
+                while (store.pendingCount(RdsEventStore.CHANNEL_CLOUD) > 0) {
+                    JSONArray storedBatch = store.readPending(
+                            RdsEventStore.CHANNEL_CLOUD, MAX_BATCH, MAX_CLOUD_PAYLOAD_BYTES);
+                    if (storedBatch.length() == 0) return;
                     JSONArray batch = new JSONArray();
-                    int end = Math.min(queue.length(), MAX_BATCH);
-                    for (int i = 0; i < end; i++) {
-                        JSONObject cloudEvent = toCloudEvent(queue.getJSONObject(i));
-                        JSONArray trial = new JSONArray(batch.toString());
-                        trial.put(cloudEvent);
-                        JSONObject trialBody = new JSONObject().put("events", trial);
-                        if (trialBody.toString().getBytes(StandardCharsets.UTF_8).length > MAX_CLOUD_PAYLOAD_BYTES) break;
-                        batch.put(cloudEvent);
+                    for (int i = 0; i < storedBatch.length(); i++) {
+                        batch.put(toCloudEvent(storedBatch.getJSONObject(i)));
                     }
-                    if (batch.length() == 0) return;
-
                     JSONObject body = new JSONObject().put("events", batch);
+                    if (body.toString().getBytes(StandardCharsets.UTF_8).length > MAX_CLOUD_PAYLOAD_BYTES) {
+                        android.util.Log.w("NexusDeviceIdentity", "Cloud batch exceeds upload limit; event remains durably queued.");
+                        return;
+                    }
                     URL endpoint = new URL(SUPABASE_URL + "/functions/v1/ingest-events");
                     connection = (HttpURLConnection) endpoint.openConnection();
                     connection.setRequestMethod("POST");
@@ -926,12 +902,13 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                     try (OutputStream output = connection.getOutputStream()) {
                         output.write(body.toString().getBytes(StandardCharsets.UTF_8));
                     }
-
                     int status = connection.getResponseCode();
-                    InputStream stream = status >= 200 && status < 300 ? connection.getInputStream() : connection.getErrorStream();
+                    InputStream stream = status >= 200 && status < 300
+                            ? connection.getInputStream() : connection.getErrorStream();
                     StringBuilder responseText = new StringBuilder();
                     if (stream != null) {
-                        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                        try (BufferedReader reader = new BufferedReader(
+                                new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                             String line;
                             while ((line = reader.readLine()) != null) responseText.append(line);
                         }
@@ -940,34 +917,27 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                         android.util.Log.w("NexusDeviceIdentity", "Cloud diagnostics sync deferred: HTTP " + status);
                         return;
                     }
-
                     JSONObject response = new JSONObject(responseText.toString());
                     if (!response.optBoolean("ok", false)) return;
                     JSONArray ack = response.optJSONArray("acknowledgedEventIds");
+                    Set<String> submittedIds = new HashSet<>();
+                    for (int i = 0; i < storedBatch.length(); i++) {
+                        submittedIds.add(storedBatch.getJSONObject(i).optString("eventId"));
+                    }
                     Set<String> acknowledgedIds = new HashSet<>();
-                    if (ack != null) for (int i = 0; i < ack.length(); i++) acknowledgedIds.add(ack.optString(i));
+                    if (ack != null) for (int i = 0; i < ack.length(); i++) {
+                        acknowledgedIds.add(ack.optString(i));
+                    }
+                    acknowledgedIds.retainAll(submittedIds);
                     if (acknowledgedIds.isEmpty()) return;
-
-                    JSONArray remaining = new JSONArray();
-                    int removed = 0;
-                    for (int i = 0; i < queue.length(); i++) {
-                        JSONObject item = queue.getJSONObject(i);
-                        if (acknowledgedIds.contains(item.optString("eventId"))) removed++;
-                        else remaining.put(item);
-                    }
-                    if (removed == 0) return;
-                    if (!prefs.edit().putString(CLOUD_OUTBOX, remaining.toString()).commit()) {
-                        throw new IllegalStateException("Unable to persist cloud diagnostics acknowledgments.");
-                    }
+                    if (store.acknowledge(RdsEventStore.CHANNEL_CLOUD, acknowledgedIds) == 0) return;
                     if (connection != null) {
                         connection.disconnect();
                         connection = null;
                     }
-                    promoteCloudOverflow(prefs);
-                    queue = new JSONArray(prefs.getString(CLOUD_OUTBOX, "[]"));
                 }
             } catch (Exception error) {
-                android.util.Log.w("NexusDeviceIdentity", "Cloud diagnostics sync failed; unacknowledged events remain queued.", error);
+                android.util.Log.w("NexusDeviceIdentity", "Cloud sync failed; unacknowledged SQLite events remain queued.", error);
             } finally {
                 if (connection != null) connection.disconnect();
             }
@@ -1104,6 +1074,263 @@ public class NexusDeviceIdentityPlugin extends Plugin {
         StringBuilder out = new StringBuilder(bytes.length * 2);
         for (byte value : bytes) out.append(String.format(java.util.Locale.ROOT, "%02x", value & 0xff));
         return out.toString();
+    }
+
+    private static RdsEventStore eventStore(Context context) {
+        RdsEventStore store = RDS_EVENT_STORE;
+        if (store == null) {
+            synchronized (NexusDeviceIdentityPlugin.class) {
+                store = RDS_EVENT_STORE;
+                if (store == null) {
+                    store = new RdsEventStore(context.getApplicationContext());
+                    RDS_EVENT_STORE = store;
+                }
+            }
+        }
+        return store;
+    }
+
+    /** Private app-local SQLite spool with independent IPC and cloud delivery states. */
+    private static final class RdsEventStore extends SQLiteOpenHelper {
+        static final int CHANNEL_IPC = 1;
+        static final int CHANNEL_CLOUD = 2;
+        private static final String DB_NAME = "nexus3d_rds_outbox_v1.db";
+        private static final int DB_VERSION = 1;
+        private static final String TABLE = "rds_events";
+        private static final Object MIGRATION_LOCK = new Object();
+
+        RdsEventStore(Context context) {
+            super(context, DB_NAME, null, DB_VERSION);
+            setWriteAheadLoggingEnabled(true);
+        }
+
+        @Override public void onCreate(SQLiteDatabase db) {
+            db.execSQL("CREATE TABLE " + TABLE + " ("
+                    + "event_id TEXT PRIMARY KEY NOT NULL,"
+                    + "payload TEXT NOT NULL,"
+                    + "ipc_pending INTEGER NOT NULL DEFAULT 0,"
+                    + "cloud_pending INTEGER NOT NULL DEFAULT 0,"
+                    + "ipc_retry_count INTEGER NOT NULL DEFAULT 0,"
+                    + "created_at INTEGER NOT NULL)");
+            db.execSQL("CREATE INDEX rds_events_ipc_pending_idx ON " + TABLE
+                    + "(ipc_pending, ipc_retry_count, created_at)");
+            db.execSQL("CREATE INDEX rds_events_cloud_pending_idx ON " + TABLE
+                    + "(cloud_pending, created_at)");
+        }
+
+        @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+            // Future migrations must preserve pending rows; never drop the outbox table.
+        }
+
+        void migrateLegacyQueues(SharedPreferences prefs) throws Exception {
+            synchronized (MIGRATION_LOCK) {
+                if (!prefs.getBoolean(SQLITE_MIGRATED, false)) {
+                    SQLiteDatabase db = getWritableDatabase();
+                    db.beginTransaction();
+                    try {
+                        importLegacyArray(db, prefs.getString(OUTBOX, "[]"), true, false);
+                        importLegacyArray(db, prefs.getString(CLOUD_OUTBOX, "[]"), false, true);
+                        importLegacyArray(db, prefs.getString(CLOUD_OVERFLOW_OUTBOX, "[]"), false, true);
+                        db.setTransactionSuccessful();
+                    } finally {
+                        db.endTransaction();
+                    }
+                    if (!prefs.edit().putBoolean(SQLITE_MIGRATED, true).commit()) {
+                        throw new IllegalStateException("SQLite migration marker could not be saved; legacy queues were retained.");
+                    }
+                }
+                if (prefs.contains(OUTBOX) || prefs.contains(CLOUD_OUTBOX)
+                        || prefs.contains(CLOUD_OVERFLOW_OUTBOX)) {
+                    if (!prefs.edit().remove(OUTBOX).remove(CLOUD_OUTBOX)
+                            .remove(CLOUD_OVERFLOW_OUTBOX).commit()) {
+                        throw new IllegalStateException("SQLite migration completed, but legacy queue cleanup is pending.");
+                    }
+                }
+            }
+        }
+
+        private void importLegacyArray(SQLiteDatabase db, String json, boolean ipc, boolean cloud)
+                throws Exception {
+            JSONArray values = new JSONArray(json == null ? "[]" : json);
+            for (int i = 0; i < values.length(); i++) {
+                JSONObject event = values.getJSONObject(i);
+                String eventId = event.optString("eventId", "");
+                if (!eventId.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")) {
+                    throw new IllegalStateException("Legacy RDS outbox contains an invalid event ID; original queue was retained.");
+                }
+                Cursor cursor = db.query(TABLE, new String[] {"event_id"}, "event_id=?",
+                        new String[] {eventId}, null, null, null, "1");
+                boolean exists;
+                try { exists = cursor.moveToFirst(); } finally { cursor.close(); }
+                if (exists) {
+                    db.execSQL("UPDATE " + TABLE + " SET "
+                            + "ipc_pending=CASE WHEN ipc_pending=1 OR ?=1 THEN 1 ELSE 0 END,"
+                            + "cloud_pending=CASE WHEN cloud_pending=1 OR ?=1 THEN 1 ELSE 0 END "
+                            + "WHERE event_id=?", new Object[] {ipc ? 1 : 0, cloud ? 1 : 0, eventId});
+                } else {
+                    ContentValues row = new ContentValues();
+                    row.put("event_id", eventId);
+                    row.put("payload", event.toString());
+                    row.put("ipc_pending", ipc ? 1 : 0);
+                    row.put("cloud_pending", cloud ? 1 : 0);
+                    row.put("created_at", event.optLong("timestampEpochMs", System.currentTimeMillis()));
+                    db.insertOrThrow(TABLE, null, row);
+                }
+            }
+        }
+
+        synchronized int enqueue(JSONArray events, boolean cloudConsent) throws Exception {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                for (int i = 0; i < events.length(); i++) {
+                    JSONObject event = events.getJSONObject(i);
+                    String eventId = event.optString("eventId", "");
+                    if (!eventId.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")) {
+                        throw new IllegalArgumentException("RDS event is missing a valid stable UUID.");
+                    }
+                    Cursor existing = db.query(TABLE, new String[] {"event_id"}, "event_id=?",
+                            new String[] {eventId}, null, null, null, "1");
+                    boolean duplicate;
+                    try { duplicate = existing.moveToFirst(); } finally { existing.close(); }
+                    if (duplicate) continue;
+
+                    int payloadBytes = event.toString().getBytes(StandardCharsets.UTF_8).length;
+                    long[] ipcUsage = pendingUsage(db, CHANNEL_IPC);
+                    long ipcAdditionalBytes = payloadBytes + (ipcUsage[0] == 0 ? 0 : 1);
+                    if (ipcUsage[0] >= MAX_QUEUE || ipcUsage[1] + ipcAdditionalBytes > MAX_OUTBOX_BYTES) {
+                        throw new IllegalStateException("Local Diagnostics SQLite outbox is full; the complete batch was not accepted.");
+                    }
+                    if (cloudConsent) {
+                        long[] cloudUsage = pendingUsage(db, CHANNEL_CLOUD);
+                        long cloudAdditionalBytes = payloadBytes + (cloudUsage[0] == 0 ? 0 : 1);
+                        if (cloudUsage[0] >= MAX_CLOUD_PENDING_EVENTS
+                                || cloudUsage[1] + cloudAdditionalBytes > MAX_CLOUD_PENDING_BYTES) {
+                            throw new IllegalStateException("Cloud SQLite outbox is full; the complete batch was not accepted. Existing events remain queued.");
+                        }
+                    }
+                    ContentValues row = new ContentValues();
+                    row.put("event_id", eventId);
+                    row.put("payload", event.toString());
+                    row.put("ipc_pending", 1);
+                    row.put("cloud_pending", cloudConsent ? 1 : 0);
+                    row.put("ipc_retry_count", 0);
+                    row.put("created_at", event.optLong("timestampEpochMs", System.currentTimeMillis()));
+                    db.insertOrThrow(TABLE, null, row);
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+            return events.length();
+        }
+
+        synchronized void ensureUniqueCode(String uniqueCode) throws Exception {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                java.util.ArrayList<ContentValues> updates = new java.util.ArrayList<>();
+                java.util.ArrayList<String> ids = new java.util.ArrayList<>();
+                Cursor cursor = db.query(TABLE, new String[] {"event_id", "payload"},
+                        null, null, null, null, null);
+                try {
+                    while (cursor.moveToNext()) {
+                        String eventId = cursor.getString(0);
+                        JSONObject event = new JSONObject(cursor.getString(1));
+                        if (event.optString("uniqueCode", "").isBlank()) {
+                            event.put("uniqueCode", uniqueCode);
+                            ContentValues values = new ContentValues();
+                            values.put("payload", event.toString());
+                            ids.add(eventId);
+                            updates.add(values);
+                        }
+                    }
+                } finally {
+                    cursor.close();
+                }
+                for (int i = 0; i < ids.size(); i++) {
+                    db.update(TABLE, updates.get(i), "event_id=?", new String[] {ids.get(i)});
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        }
+
+        private long[] pendingUsage(SQLiteDatabase db, int channel) {
+            String column = channel == CHANNEL_IPC ? "ipc_pending" : "cloud_pending";
+            Cursor cursor = db.rawQuery("SELECT payload FROM " + TABLE + " WHERE " + column + "=1", null);
+            long count = 0;
+            long bytes = 2; // Match the [] wrapper used by the legacy JSON-array quota.
+            try {
+                while (cursor.moveToNext()) {
+                    if (count > 0) bytes++; // Comma separator between JSON array entries.
+                    bytes += cursor.getString(0).getBytes(StandardCharsets.UTF_8).length;
+                    count++;
+                }
+            } finally {
+                cursor.close();
+            }
+            return new long[] {count, bytes};
+        }
+
+        synchronized int pendingCount(int channel) {
+            String column = channel == CHANNEL_IPC ? "ipc_pending" : "cloud_pending";
+            Cursor cursor = getReadableDatabase().rawQuery(
+                    "SELECT COUNT(*) FROM " + TABLE + " WHERE " + column + "=1", null);
+            try { return cursor.moveToFirst() ? cursor.getInt(0) : 0; }
+            finally { cursor.close(); }
+        }
+
+        synchronized JSONArray readPending(int channel, int limit, int maxBytes) throws Exception {
+            String column = channel == CHANNEL_IPC ? "ipc_pending" : "cloud_pending";
+            String order = channel == CHANNEL_IPC
+                    ? "ipc_retry_count ASC, created_at ASC, rowid ASC"
+                    : "created_at ASC, rowid ASC";
+            Cursor cursor = getReadableDatabase().query(TABLE, new String[] {"payload"},
+                    column + "=1", null, null, null, order, Integer.toString(limit));
+            JSONArray result = new JSONArray();
+            int bytes = 2;
+            try {
+                while (cursor.moveToNext()) {
+                    String payload = cursor.getString(0);
+                    int size = payload.getBytes(StandardCharsets.UTF_8).length + (result.length() == 0 ? 0 : 1);
+                    if (bytes + size > maxBytes) break;
+                    result.put(new JSONObject(payload));
+                    bytes += size;
+                }
+            } finally {
+                cursor.close();
+            }
+            return result;
+        }
+
+        synchronized int acknowledge(int channel, Set<String> eventIds) {
+            if (eventIds == null || eventIds.isEmpty()) return 0;
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            int changed = 0;
+            try {
+                String column = channel == CHANNEL_IPC ? "ipc_pending" : "cloud_pending";
+                ContentValues values = new ContentValues();
+                values.put(column, 0);
+                for (String id : eventIds) {
+                    changed += db.update(TABLE, values, "event_id=? AND " + column + "=1",
+                            new String[] {id});
+                }
+                db.delete(TABLE, "ipc_pending=0 AND cloud_pending=0", null);
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+            return changed;
+        }
+
+        synchronized void incrementIpcRetry(String eventId) {
+            getWritableDatabase().execSQL("UPDATE " + TABLE
+                    + " SET ipc_retry_count=ipc_retry_count+1 WHERE event_id=? AND ipc_pending=1",
+                    new Object[] {eventId});
+        }
     }
 
     private static final class Identity {
