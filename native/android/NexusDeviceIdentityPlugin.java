@@ -594,7 +594,7 @@ public class NexusDeviceIdentityPlugin extends Plugin {
                 try {
                     Identity identity = loadOrCreate(getContext(), "");
                     if (!prefs.getBoolean(REGISTERED, false)) {
-                        registrationExecutor.execute(() -> registerWithBackend(identity));
+                        promptForEnrollmentChallenge(identity, prefs);
                     } else {
                         scheduleCloudOutboxFlush();
                         if (appForeground) onAppForegroundChanged(getContext().getApplicationContext(), true);
