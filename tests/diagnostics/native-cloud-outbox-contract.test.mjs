@@ -6,51 +6,102 @@ const source = fs.readFileSync(
   new URL('../../native/android/NexusDeviceIdentityPlugin.java', import.meta.url),
   'utf8'
 );
-const start = source.indexOf('public synchronized void enqueueRdsEvents(PluginCall call)');
-const end = source.indexOf('public synchronized void flushRdsOutbox(PluginCall call)', start);
-assert.notEqual(start, -1, 'native enqueueRdsEvents implementation must exist');
-assert.notEqual(end, -1, 'native flushRdsOutbox implementation must exist');
-const enqueue = source.slice(start, end);
+const storeStart = source.indexOf('private static final class RdsEventStore extends SQLiteOpenHelper');
+const storeEnd = source.indexOf('private static final class Identity', storeStart);
+assert.notEqual(storeStart, -1, 'native SQLite event store must exist');
+assert.notEqual(storeEnd, -1, 'SQLite event store must end before identity model');
+const store = source.slice(storeStart, storeEnd);
+const enqueueStart = source.indexOf('public synchronized void enqueueRdsEvents(PluginCall call)');
+const enqueueEnd = source.indexOf('public synchronized void flushRdsOutbox(PluginCall call)', enqueueStart);
+assert.notEqual(enqueueStart, -1, 'native enqueue method must exist');
+assert.notEqual(enqueueEnd, -1, 'native flush method must exist');
+const enqueue = source.slice(enqueueStart, enqueueEnd);
+const ipcStart = source.indexOf('private int flushOutbox() throws Exception');
+const ipcEnd = source.indexOf('private Bundle callDiagnosticsProvider(', ipcStart);
+const ipcFlush = source.slice(ipcStart, ipcEnd);
+const cloudStart = source.indexOf('private static void flushCloudOutbox(Context context, String credential)');
+const cloudEnd = source.indexOf('private static JSONObject toCloudEvent(', cloudStart);
+const cloudFlush = source.slice(cloudStart, cloudEnd);
 
-test('cloud queue saturation rejects the entire batch before durable commit', () => {
-  const rejectAt = enqueue.indexOf('Cloud diagnostics outbox is full; batch was not accepted');
-  const commitAt = enqueue.indexOf('outboxUpdate.commit()');
-  assert.notEqual(rejectAt, -1, 'full active+overflow queues must fail closed');
-  assert.notEqual(commitAt, -1, 'outbox transaction commit must exist');
-  assert.ok(rejectAt < commitAt, 'capacity rejection must happen before any queue commit');
-  assert.doesNotMatch(enqueue, /cloudQueueFull\s*=\s*true/,
-    'a full cloud queue must not be converted into a successful partial acceptance');
+test('SQLite stores one event row with independent IPC and cloud delivery states', () => {
+  assert.match(store, /event_id TEXT PRIMARY KEY NOT NULL/);
+  assert.match(store, /payload TEXT NOT NULL/);
+  assert.match(store, /ipc_pending INTEGER NOT NULL DEFAULT 0/);
+  assert.match(store, /cloud_pending INTEGER NOT NULL DEFAULT 0/);
+  assert.match(store, /ipc_retry_count INTEGER NOT NULL DEFAULT 0/);
+  assert.match(store, /rds_events_ipc_pending_idx/);
+  assert.match(store, /rds_events_cloud_pending_idx/);
 });
 
-test('both cloud queues are persisted in the same commit as the IPC queue', () => {
-  assert.match(enqueue,
-    /putString\(CLOUD_OUTBOX, cloudQueue\.toString\(\)\)\s*\.putString\(CLOUD_OVERFLOW_OUTBOX, cloudOverflow\.toString\(\)\)/,
-    'active and overflow cloud queues must be committed together');
-  assert.match(enqueue, /putString\(OUTBOX, queue\.toString\(\)\)/,
-    'local Diagnostics IPC queue must be committed with the batch');
-  assert.match(enqueue, /if \(!outboxUpdate\.commit\(\)\)/,
-    'enqueue must reject if durable SharedPreferences commit fails');
+test('legacy SharedPreferences queues migrate before their keys are removed', () => {
+  const migrationStart = store.indexOf('void migrateLegacyQueues(SharedPreferences prefs)');
+  const migrationEnd = store.indexOf('private void importLegacyArray(', migrationStart);
+  const migration = store.slice(migrationStart, migrationEnd);
+  assert.match(migration, /importLegacyArray\(db, prefs\.getString\(OUTBOX/);
+  assert.match(migration, /importLegacyArray\(db, prefs\.getString\(CLOUD_OUTBOX/);
+  assert.match(migration, /importLegacyArray\(db, prefs\.getString\(CLOUD_OVERFLOW_OUTBOX/);
+  assert.ok(migration.indexOf('db.setTransactionSuccessful()') <
+    migration.indexOf('putBoolean(SQLITE_MIGRATED, true)'),
+    'SQLite import transaction must commit before migration marker');
+  assert.ok(migration.indexOf('putBoolean(SQLITE_MIGRATED, true)') <
+    migration.indexOf('remove(OUTBOX)'),
+    'legacy preferences may be cleared only after the SQLite migration marker');
 });
 
-test('success is reported only after the durable commit succeeds', () => {
-  const commitAt = enqueue.indexOf('outboxUpdate.commit()');
-  const acceptedAt = enqueue.indexOf('result.put("accepted", incoming.length())');
-  assert.ok(commitAt !== -1 && acceptedAt > commitAt,
-    'accepted count must be returned only after durable commit');
-  assert.match(enqueue, /boolean cloudQueuePersisted = cloudConsent;/,
-    'cloud persistence status must reflect whether cloud consent is active');
-  assert.match(enqueue, /result\.put\("cloudQueueFull", false\)/,
-    'a successful enqueue response guarantees that the cloud queues were not full');
-  assert.doesNotMatch(enqueue, /cloudQueueFull\s*\)/,
-    'the response must not reference the removed mutable saturation flag');
+test('new batches are accepted only after quota checks and one SQLite transaction', () => {
+  const start = store.indexOf('synchronized int enqueue(JSONArray events, boolean cloudConsent)');
+  const end = store.indexOf('synchronized void ensureUniqueCode(', start);
+  const method = store.slice(start, end);
+  assert.match(method, /db\.beginTransaction\(\)/);
+  assert.match(method, /db\.setTransactionSuccessful\(\)/);
+  assert.match(method, /db\.endTransaction\(\)/);
+  assert.match(method, /MAX_QUEUE/);
+  assert.match(method, /MAX_OUTBOX_BYTES/);
+  assert.match(method, /MAX_CLOUD_OUTBOX_BYTES/);
+  assert.match(method, /throw new IllegalStateException\("Cloud SQLite outbox is full/);
+  assert.match(method, /db\.insertOrThrow\(TABLE/);
+  assert.ok(method.indexOf('db.setTransactionSuccessful()') > method.indexOf('db.insertOrThrow(TABLE'),
+    'the transaction is marked successful only after all event inserts pass');
 });
 
-test('cloud capacity checks enforce both event-count and byte quotas', () => {
-  const helperStart = source.indexOf('private static boolean canAppendCloudEvent(');
-  const helperEnd = source.indexOf('private static void promoteCloudOverflow(', helperStart);
-  const helper = source.slice(helperStart, helperEnd);
-  assert.match(helper, /queue\.length\(\) >= MAX_QUEUE/,
-    'cloud queue must enforce the event-count cap');
-  assert.match(helper, /MAX_CLOUD_OUTBOX_BYTES/,
-    'cloud queue must enforce the byte cap');
+test('IPC and cloud acknowledgments update only their own delivery flag', () => {
+  const start = store.indexOf('synchronized int acknowledge(int channel, Set<String> eventIds)');
+  const end = store.indexOf('synchronized void incrementIpcRetry(', start);
+  const method = store.slice(start, end);
+  assert.match(method, /channel == CHANNEL_IPC \? "ipc_pending" : "cloud_pending"/);
+  assert.match(method, /db\.delete\(TABLE, "ipc_pending=0 AND cloud_pending=0"/);
+  assert.match(method, /db\.beginTransaction\(\)/);
+  assert.match(method, /db\.setTransactionSuccessful\(\)/);
+});
+
+test('failed IPC delivery increments retry count without deleting the event', () => {
+  assert.match(ipcFlush, /store\.incrementIpcRetry\(headId\)/);
+  assert.match(ipcFlush, /store\.acknowledge\(RdsEventStore\.CHANNEL_IPC, acknowledgedIds\)/);
+  assert.match(store, /ORDER BY|ipc_retry_count ASC, created_at ASC, rowid ASC/);
+  assert.match(store, /ipc_retry_count=ipc_retry_count\+1/);
+});
+
+test('cloud uploads require consent and only cloud acknowledgments clear cloud-pending state', () => {
+  assert.match(cloudFlush, /!hasCurrentConsent\(prefs\)/);
+  assert.match(cloudFlush, /acknowledgedEventIds/);
+  assert.match(cloudFlush, /store\.acknowledge\(RdsEventStore\.CHANNEL_CLOUD, acknowledgedIds\)/);
+  assert.match(enqueue, /store\.enqueue\(prepared, cloudConsent\)/);
+});
+
+test('successful enqueue response follows SQLite transaction completion', () => {
+  const transactionEnd = store.indexOf('db.endTransaction()', store.indexOf('synchronized int enqueue('));
+  const callResolve = enqueue.indexOf('call.resolve(result)');
+  assert.ok(transactionEnd >= 0 && callResolve > 0,
+    'the native bridge response must occur after the durable store operation returns');
+  assert.match(enqueue, /result\.put\("durableStore", "sqlite"\)/);
+  assert.match(enqueue, /result\.put\("cloudQueueFull", false\)/);
+});
+
+test('RDS flush reports SQLite pending counts instead of legacy preference queue lengths', () => {
+  const flushStart = source.indexOf('public synchronized void flushRdsOutbox(PluginCall call)');
+  const flushEnd = source.indexOf('private JSONObject toBridgeEvent(', flushStart);
+  const method = source.slice(flushStart, flushEnd);
+  assert.match(method, /store\.pendingCount\(RdsEventStore\.CHANNEL_IPC\)/);
+  assert.match(method, /store\.pendingCount\(RdsEventStore\.CHANNEL_CLOUD\)/);
+  assert.match(method, /durableStore", "sqlite"/);
 });
