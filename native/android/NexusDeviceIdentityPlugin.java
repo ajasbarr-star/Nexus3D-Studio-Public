@@ -492,13 +492,26 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             content.setPadding(padding, padding / 2, padding, 0);
 
             android.widget.TextView instructions = new android.widget.TextView(activity);
-            instructions.setText("This new installation needs a one-time Owner Admin enrollment challenge before cloud registration. The Installation ID has been copied to your clipboard. In Nexus3D Diagnostics, issue a challenge for this exact ID, copy it, return here and paste it below. The challenge expires in 10 minutes.");
+            instructions.setText("This new installation needs a one-time Owner Admin enrollment challenge before cloud registration. Copy the Installation ID below, open Nexus3D Diagnostics and issue a challenge for this exact ID. Copy that challenge, return here and paste it below. The challenge expires in 10 minutes.");
             content.addView(instructions);
 
             android.widget.TextView installationLabel = new android.widget.TextView(activity);
             installationLabel.setText("Installation ID: " + identity.installationId);
             installationLabel.setPadding(0, padding, 0, padding / 2);
             content.addView(installationLabel);
+
+            android.widget.Button copyInstallationId = new android.widget.Button(activity);
+            copyInstallationId.setText("Copy Installation ID");
+            copyInstallationId.setOnClickListener(view -> {
+                android.content.ClipboardManager clipboard = (android.content.ClipboardManager)
+                        activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText(
+                            "Nexus3D Installation ID", identity.installationId));
+                    android.widget.Toast.makeText(activity, "Installation ID copied.", android.widget.Toast.LENGTH_SHORT).show();
+                }
+            });
+            content.addView(copyInstallationId);
 
             android.widget.EditText challengeInput = new android.widget.EditText(activity);
             challengeInput.setSingleLine(true);
@@ -507,13 +520,6 @@ public class NexusDeviceIdentityPlugin extends Plugin {
             challengeInput.setHint("48-character Owner Admin challenge");
             challengeInput.setSelectAllOnFocus(true);
             content.addView(challengeInput);
-
-            android.content.ClipboardManager clipboard = (android.content.ClipboardManager)
-                    activity.getSystemService(Context.CLIPBOARD_SERVICE);
-            if (clipboard != null) {
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText(
-                        "Nexus3D Installation ID", identity.installationId));
-            }
 
             android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity)
                     .setTitle("Owner Admin Enrollment Required")
