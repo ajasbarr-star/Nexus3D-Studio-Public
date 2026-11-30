@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - feature/device-identity-recovery-20261130
+      - 'ci/**'
   pull_request:
     branches:
       - main
