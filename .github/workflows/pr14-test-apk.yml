@@ -61,6 +61,54 @@ jobs:
       - name: Sync Capacitor plugins
         run: npx cap sync android
 
+      - name: Validate and decode trusted Nexus3D Test signing keystore
+        env:
+          TEST_KEYSTORE_BASE64: ${{ secrets.TEST_ANDROID_KEYSTORE_BASE64 }}
+          TEST_KEYSTORE_PASSWORD: ${{ secrets.TEST_ANDROID_KEYSTORE_PASSWORD }}
+          TEST_KEY_PASSWORD: ${{ secrets.TEST_ANDROID_KEY_PASSWORD || secrets.TEST_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TEST_KEYSTORE_BASE64" ] || [ -z "$TEST_KEYSTORE_PASSWORD" ] || [ -z "$TEST_KEY_PASSWORD" ]; then
+            echo "::error::Missing Test signing secrets. Configure TEST_ANDROID_KEYSTORE_BASE64 and TEST_ANDROID_KEYSTORE_PASSWORD; TEST_ANDROID_KEY_PASSWORD may match the keystore password."
+            exit 1
+          fi
+          printf '%s' "$TEST_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/nexus3d-test-release.jks"
+          test -s "$RUNNER_TEMP/nexus3d-test-release.jks"
+
+      - name: Configure trusted Test signing for Debug runtime APK
+        env:
+          NEXUS3D_KEYSTORE_PATH: ${{ runner.temp }}/nexus3d-test-release.jks
+          NEXUS3D_KEYSTORE_PASSWORD: ${{ secrets.TEST_ANDROID_KEYSTORE_PASSWORD }}
+          NEXUS3D_KEY_ALIAS: nexus3dtest
+          NEXUS3D_KEY_PASSWORD: ${{ secrets.TEST_ANDROID_KEY_PASSWORD || secrets.TEST_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          cat > android/nexus3d-test-signing.gradle <<'GRADLE'
+          def nexus3dKeystorePath = System.getenv("NEXUS3D_KEYSTORE_PATH")
+          def nexus3dStorePassword = System.getenv("NEXUS3D_KEYSTORE_PASSWORD")
+          def nexus3dKeyAlias = System.getenv("NEXUS3D_KEY_ALIAS")
+          def nexus3dKeyPassword = System.getenv("NEXUS3D_KEY_PASSWORD")
+          if (!nexus3dKeystorePath || !nexus3dStorePassword || !nexus3dKeyAlias || !nexus3dKeyPassword) {
+              throw new GradleException("Nexus3D trusted Test signing configuration is incomplete.")
+          }
+          android {
+              signingConfigs {
+                  nexus3dTrustedTest {
+                      storeFile file(nexus3dKeystorePath)
+                      storePassword nexus3dStorePassword
+                      keyAlias nexus3dKeyAlias
+                      keyPassword nexus3dKeyPassword
+                  }
+              }
+              buildTypes {
+                  debug {
+                      signingConfig signingConfigs.nexus3dTrustedTest
+                  }
+              }
+          }
+          GRADLE
+          printf '\napply from: rootProject.file("nexus3d-test-signing.gradle")\n' >> android/app/build.gradle
+
+
       - name: Verify Test application ID before packaging
         run: |
           grep -q "appId: 'com.nexus3d.studio.test'" capacitor.config.ts
@@ -68,7 +116,7 @@ jobs:
           grep -q 'registerPlugin(NexusDeviceIdentityPlugin.class)' native/android/MainActivity.java
           grep -q 'registerPlugin(NexusProjectFilesPlugin.class)' native/android/MainActivity.java
 
-      - name: Build unsigned debug Test APK (no release keys)
+      - name: Build trusted-signature Debug Test APK
         working-directory: android
         run: ./gradlew :app:assembleDebug --no-daemon
 
@@ -83,6 +131,17 @@ jobs:
             echo "::error::Unexpected APK package ID: $PACKAGE_ID"
             exit 1
           fi
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/apk-signature.txt"
+          ACTUAL_CERT="$(sed -n 's/.*certificate SHA-256 digest: *//Ip' "$RUNNER_TEMP/apk-signature.txt" | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          EXPECTED_CERT="99096295753f31b52fb01be570ab377ea61f4a64d40cd8d32e7e36ebc285472b"
+          if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
+            echo "::error::APK signing certificate does not match the Diagnostics trusted Editor Test certificate."
+            echo "Expected SHA-256: $EXPECTED_CERT"
+            echo "Actual SHA-256:   $ACTUAL_CERT"
+            exit 1
+          fi
           APK_NAME="Nexus3D_Test_PR14_run${GITHUB_RUN_NUMBER}_${GITHUB_SHA::7}.apk"
           mkdir -p dist/nexus3d-pr14-test
           cp "$APK" "dist/nexus3d-pr14-test/$APK_NAME"
@@ -94,8 +153,10 @@ jobs:
           Commit: ${GITHUB_SHA}
           GitHub Actions Run: ${GITHUB_RUN_NUMBER}
           Package ID: ${PACKAGE_ID}
-          Build type: Debug (debug-signed by Android build tools; not a release-signed APK)
-          Release keystore used: No
+          Build type: Debug (signed with the trusted Nexus3D Test keystore for Diagnostics IPC compatibility)
+          Test keystore used: Yes
+          Production/Original signing key used: No
+          Diagnostics trusted certificate SHA-256: 99096295753f31b52fb01be570ab377ea61f4a64d40cd8d32e7e36ebc285472b
           Original APK modified: No
           APK filename: ${APK_NAME}
           APK size: ${APK_SIZE} bytes
